@@ -1,0 +1,42 @@
+# Build & install directories
+build/
+build-*/
+cmake-build-*/
+install/
+out/
+dist/
+_deps/
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+cmake_install.cmake
+install_manifest*.txt
+CTestTestfile.cmake
+Testing/
+CPackConfig.cmake
+CPackSourceConfig.cmake
+CMakeUserPresets.json
+compile_commands.json
+
+# Build system files (Make / Ninja)
+Makefile
+build.ninja
+.ninja_deps
+.ninja_log
+
+# Compiled artifacts & packages
+*.o
+*.obj
+*.a
+*.lib
+*.so
+*.so.*
+*.dylib
+*.dll
+*.exe
+*.pdb
+*.ilk
+*.exp
+*.zip

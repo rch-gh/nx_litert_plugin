@@ -19,7 +19,7 @@
 #include "event.h"
 #include "track.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 class RoiProcessor
 {
@@ -71,7 +71,7 @@ private:
             AreaState filteredState = AreaState::none;
             AreaState newFilteredState = AreaState::none;
             int64_t newFilteredStateTimestampUs = std::numeric_limits<int64_t>::max();
-            boost::optional<Point> detectionBoundingBoxCenterBeforeAreaEnter;
+            std::optional<Point> detectionBoundingBoxCenterBeforeAreaEnter;
             IntervalCalculator intervalCalculator;
         };
 
@@ -124,4 +124,4 @@ private:
     std::optional<int64_t> m_loiteringStartTimestampUs;
 };
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

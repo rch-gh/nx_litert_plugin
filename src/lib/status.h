@@ -2,7 +2,7 @@
 
 #pragma once
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 enum class Status
 {
@@ -12,4 +12,4 @@ enum class Status
     finished
 };
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

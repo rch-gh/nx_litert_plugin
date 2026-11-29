@@ -9,7 +9,7 @@
 
 #include "geometry.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 struct BestShot
 {
@@ -22,4 +22,4 @@ struct BestShot
 using BestShotPtr = std::shared_ptr<BestShot>;
 using BestShotList = std::vector<BestShotPtr>;
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

@@ -13,7 +13,7 @@
 #include "roi_processor.h"
 #include "track.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 using namespace std::string_literals;
 
@@ -59,6 +59,9 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
         }
     }
 
+    if (detections.empty() && !m_personTracker->hasActiveTracks())
+        return {};
+
     PersonTracker::Result trackerResult;
     try
     {
@@ -90,6 +93,41 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
         trackerResult.events,
         roiEvents,
     };
+}
+
+void ObjectDetectionProcessor::advanceMissedFrames(size_t missedFrames)
+{
+    if (m_terminated || !m_personTracker || missedFrames == 0)
+        return;
+
+    if (m_personTracker->hasActiveTracks())
+        m_personTracker->advanceMissedFrames(missedFrames);
+}
+
+ObjectDetectionProcessor::Result ObjectDetectionProcessor::resetOnStreamDiscontinuity()
+{
+    if (m_terminated)
+        return {};
+
+    Result result;
+    if (m_personTracker && m_personTracker->hasActiveTracks())
+    {
+        try
+        {
+            result.events = m_personTracker->finishAllTracks();
+            if (m_roiProcessor && !result.events.empty())
+                result.roiEvents = m_roiProcessor->run({}, result.events, true);
+        }
+        catch (const std::exception& e)
+        {
+            m_terminated = true;
+            throw FrameProcessingError("Stream discontinuity reset error: "s + e.what());
+        }
+    }
+
+    m_personTracker = std::make_unique<PersonTracker>(m_modelDir, logUtils, m_config);
+    m_roiProcessor = std::make_unique<RoiProcessor>(logUtils, m_config);
+    return result;
 }
 
 void ObjectDetectionProcessor::setConfig(const std::shared_ptr<const Config> config)
@@ -128,4 +166,4 @@ void ObjectDetectionProcessor::setFps(float fps)
     m_personTracker->setConfig(m_config, /*updateFpsOnly*/ true);
 }
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

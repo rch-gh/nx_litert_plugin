@@ -20,10 +20,10 @@
 #include "engine.h"
 #include "lib/config.h"
 #include "lib/object_detection_processor.h"
-#include "lib/openvino_object_detection_analytics_plugin_ini.h"
+#include "lib/nx_litert_plugin_ini.h"
 #include "lib/utils.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
     
 using MetadataPacketList = std::vector<nx::sdk::Ptr<nx::sdk::analytics::IMetadataPacket>>;
 
@@ -44,9 +44,11 @@ protected:
 
 private:
     bool needToDetectObjects(
-        const sdk::analytics::IUncompressedVideoFrame *nxFrame) const noexcept;
+        const sdk::analytics::IUncompressedVideoFrame *nxFrame,
+        NormalizedCropRoi* outMotionRoi = nullptr,
+        std::vector<uint8_t>* outMotionMask = nullptr,
+        bool* outResetMotionHistory = nullptr) const noexcept;
 
-    int calcObjectDetectionPeriod() const;
     void pushMetadataPackets(const MetadataPacketList& metadataPackets);
     void updateConfigOnFpsChange(const Frame &frame);
     void processFrame(nx::sdk::Ptr<const nx::sdk::analytics::IUncompressedVideoFrame> nxFrame) noexcept;
@@ -58,7 +60,7 @@ private:
     Engine* const m_engine = nullptr;
 
     std::unique_ptr<ObjectDetectionProcessor> m_objectDetectionProcessor;
-    const std::unique_ptr<nx::sdk::MediaStreamStatistics> m_mediaStreamStatistics =
+    std::unique_ptr<nx::sdk::MediaStreamStatistics> m_mediaStreamStatistics =
         std::make_unique<nx::sdk::MediaStreamStatistics>();
     std::shared_ptr<const Config> m_config;
     bool m_terminated = false;
@@ -66,11 +68,13 @@ private:
     bool m_terminatedPrevious = false;
     float m_fps = 30.0F;
     int m_detectionFrequencyFps = 5;
-    bool m_isExponentialBackoffActive = false; //< When no detection were found set it to true.
+    int64_t m_nextInferenceTimestampUs = 0;
+    int m_emptyDetectionStreak = 0;
+    std::vector<uint8_t> m_currentMotionMask;
+    std::vector<uint8_t> m_previousMotionMask;
+    std::optional<NormalizedCropRoi> m_configuredRoiBounds;
+    std::optional<int64_t> m_lastFrameTimestampUs;
     int64_t m_fpsChangeTimestampUs = 0;
-    float m_exponentialBackoffObjectDetectionPeriod = m_fps / m_detectionFrequencyFps;
-
-    static constexpr int m_maxExponentialBackoffObjectDetectionPeriod = 1024;
 };
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

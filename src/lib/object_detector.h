@@ -2,22 +2,20 @@
 
 #pragma once
 
-#include <boost/optional.hpp>
+#include <array>
+#include <cstdint>
+#include <filesystem>
+#include <string>
+#include <vector>
 
-#include <opencv2/core/mat.hpp>
-
-#include <inference_engine.hpp>
-
-#include <nx/sdk/analytics/helpers/object_metadata.h>
 #include <nx/sdk/helpers/log_utils.h>
 
 #include "config.h"
-#include "openvino_log_utils.h"
-#include "network.h"
 #include "detection.h"
 #include "frame.h"
+#include "network.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 class ObjectDetector: public Network
 {
@@ -27,61 +25,40 @@ public:
         nx::sdk::LogUtils logUtils,
         const std::shared_ptr<const Config>& config);
 
-    virtual std::string modelName() const override
-        { return "pedestrian-and-vehicle-detector-adas-0001"; }
-
+    virtual std::string modelName() const override;
     virtual std::string purpose() const override { return "object detection"; }
 
     DetectionList run(const Frame& frame);
 
 protected:
-    virtual InferenceEngine::CNNNetwork loadModel() override;
-    virtual void prepareInputBlobs(InferenceEngine::CNNNetwork network) override;
-    virtual void prepareOutputBlobs(InferenceEngine::CNNNetwork network) override;
-
-    virtual int expectedInputSize() const override { return 1; }
-
-    virtual boost::optional<InferenceEngine::Precision> inputPrecision() const override
-    {
-        return InferenceEngine::Precision(InferenceEngine::Precision::U8);
-    }
-
-    virtual boost::optional<InferenceEngine::Layout> inputLayout() const override
-    {
-        return InferenceEngine::Layout::NCHW;
-    }
-
-    virtual int expectedOutputSize() const override { return 1; }
-
-    virtual boost::optional<InferenceEngine::Precision> outputPrecision() const override
-    {
-        return InferenceEngine::Precision(InferenceEngine::Precision::FP32);
-    }
-
-    virtual boost::optional<InferenceEngine::Layout> outputLayout() const override
-    {
-        return InferenceEngine::Layout(InferenceEngine::Layout::NCHW);
-    }
-
-    virtual void createInferenceRequest() override;
+    virtual std::filesystem::path resolveModelPath() const override;
+    virtual void onModelLoaded() override;
 
 private:
     DetectionList runImpl(const Frame& frame);
-
-    std::shared_ptr<Detection> convertRawDetectionToDetection(
-        const float rawDetection[],
-        int64_t timestampUs) const;
-
-    void setImageInfoBlob();
+    void preprocessFrame(const Frame& frame);
+    DetectionList postprocessSsd(int64_t timestampUs) const;
+    DetectionList postprocessYolov8(int64_t timestampUs) const;
+    DetectionList postprocessYolo26n(int64_t timestampUs) const;
 
 private:
-    std::vector<std::string> m_labels;
-    int m_maxProposalCount = 0;
-    int m_objectSize = 0;
     int m_networkInputHeight = 0;
     int m_networkInputWidth = 0;
+    int m_networkInputChannels = 3;
+    bool m_inputIsNchw = false;
+    TfLiteType m_inputType = kTfLiteUInt8;
+    bool m_int8FastXor = false;
+    std::array<int8_t, 256> m_int8Lut{};
+    NormalizedCropRoi m_activeCrop;
+
+    std::vector<uint8_t> m_scaledY;
+    std::vector<uint8_t> m_scaledU;
+    std::vector<uint8_t> m_scaledV;
+    std::vector<uint8_t> m_resizedRgb;
 };
 
 const std::string kPersonObjectType = "nx.base.Person";
+const std::string kVehicleObjectType = "nx.base.Vehicle";
+const std::string kAnimalObjectType = "nx.base.Animal";
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

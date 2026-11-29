@@ -2,19 +2,12 @@
 
 #include "person_tracker.h"
 
-#include <boost/optional.hpp>
-
-#include <opencv2/core/core.hpp>
-
 #include "exceptions.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 using namespace std::string_literals;
-
-using namespace cv;
-using namespace cv::tbm;
-
+using namespace tbm;
 using namespace nx::sdk;
 using namespace nx::sdk::analytics;
 
@@ -29,14 +22,37 @@ PersonTracker::PersonTracker(
     setConfig(config);
 }
 
-void PersonTracker::setConfig(const std::shared_ptr<const Config> config, bool updateFpsOnly)
+void PersonTracker::setConfig(const std::shared_ptr<const Config> config, bool /*updateFpsOnly*/)
 {
-    if (!updateFpsOnly)
-    {
-        m_personReIdDescriptor = std::make_shared<PersonReIdDescriptor>(PersonReIdDescriptor(
-                m_modelDir, logUtils, config));
-    }
     m_tracker = createPersonTrackerByMatching(config->minFrameCountIntervalBetweenTracks());
+}
+
+bool PersonTracker::hasActiveTracks() const
+{
+    return !m_tracks.empty() || (m_tracker && !m_tracker->tracks().empty());
+}
+
+void PersonTracker::advanceMissedFrames(size_t missedFrames)
+{
+    if (m_tracker && missedFrames > 0)
+        m_tracker->advanceLostTracks(missedFrames);
+}
+
+EventList PersonTracker::finishAllTracks()
+{
+    if (m_tracks.empty())
+        return {};
+
+    for (auto& pair: m_tracks)
+    {
+        if (pair.second)
+            pair.second->finish();
+    }
+
+    EventList events = generateEvents();
+    m_tracks.clear();
+    m_personDetectionStartTimestampUs = std::nullopt;
+    return events;
 }
 
 PersonTracker::Result PersonTracker::run(const Frame& frame, const DetectionList& detections)
@@ -44,10 +60,6 @@ PersonTracker::Result PersonTracker::run(const Frame& frame, const DetectionList
     try
     {
         return runImpl(frame, detections);
-    }
-    catch (const cv::Exception& e)
-    {
-        throw ObjectTrackingError(cvExceptionToStdString(e));
     }
     catch (const std::exception& e)
     {
@@ -63,7 +75,7 @@ PersonTracker::Result PersonTracker::runImpl(const Frame& frame, const Detection
     TrackedObjects detectionsToTrack = convertDetectionsToTrackedObjects(frame, detections);
 
     // Perform tracking and extract tracked detections.
-    m_tracker->process(frame.cvMat, detectionsToTrack, (uint64_t) frame.timestampUs);
+    m_tracker->process(frame.mat, detectionsToTrack, (uint64_t) frame.timestampUs);
     const TrackedObjects trackedDetections = m_tracker->trackedDetections();
 
     DetectionInternalList detectionsInternal =
@@ -111,15 +123,15 @@ TrackList PersonTracker::extractTracks() const
 
 void PersonTracker::finishTracks()
 {
-    const std::unordered_map<size_t, cv::tbm::Track> cvTracks = m_tracker->tracks();
-    for (const auto& pair: cvTracks)
+    const auto& tbmTracks = m_tracker->tracks();
+    for (const auto& pair: tbmTracks)
     {
-        const size_t cvTrackId = pair.first;
-        const cv::tbm::Track& cvTrack = pair.second;
+        const size_t tbmTrackId = pair.first;
+        const tbm::Track& tbmTrack = pair.second;
 
-        const Uuid trackId = m_idMapper->get(cvTrack.first_object.object_id);
+        const Uuid trackId = m_idMapper->get(tbmTrack.first_object.object_id);
 
-        if (m_tracker->isTrackForgotten(cvTrackId))
+        if (m_tracker->isTrackForgotten(tbmTrackId))
         {
             if (m_tracks.find(trackId) != m_tracks.end())
                 m_tracks[trackId]->finish();
@@ -127,42 +139,31 @@ void PersonTracker::finishTracks()
     }
 }
 
-cv::Ptr<ITrackerByMatching> PersonTracker::createPersonTrackerByMatching(int forgetDelay)
+std::shared_ptr<ITrackerByMatching> PersonTracker::createPersonTrackerByMatching(int forgetDelay)
 {
     TrackerParams params;
 
-    params.aff_thr_fast = 0.9F;
-    params.aff_thr_strong = 0.5F;
+    params.aff_thr_fast = 0.85F;
     params.drop_forgotten_tracks = false; //< To detect just finished tracks
     params.forget_delay = forgetDelay;
     params.max_num_objects_in_track = 0; //< Unlimited
+    params.bbox_aspect_ratios_range = Vec2f(0.15F, 6.0F);
+    params.bbox_heights_range = Vec2f(15.0F, 4320.0F);
 
-    cv::Ptr<ITrackerByMatching> tracker = createTrackerByMatching(params);
+    std::shared_ptr<ITrackerByMatching> tracker = createTrackerByMatching(params);
 
     static const Size kDescriptorFastSize(16, 32);
     std::shared_ptr<IImageDescriptor> descriptorFast =
-        std::make_shared<ResizedImageDescriptor>(
-            kDescriptorFastSize, InterpolationFlags::INTER_LINEAR);
+        std::make_shared<ResizedImageDescriptor>(kDescriptorFastSize);
     std::shared_ptr<IDescriptorDistance> distanceFast =
         std::make_shared<MatchTemplateDistance>();
 
     tracker->setDescriptorFast(descriptorFast);
     tracker->setDistanceFast(distanceFast);
 
-    std::shared_ptr<IDescriptorDistance> distanceStrong =
-        std::make_shared<CosDistance>(CosDistance(cv::Size(
-            /*_width*/ PersonReId::kChannelCount,
-            /*_height*/ 1)));
-
-    tracker->setDescriptorStrong(m_personReIdDescriptor);
-    tracker->setDistanceStrong(distanceStrong);
-
     return tracker;
 }
 
-/**
- * Cleanup ids of the objects that belong to the forgotten tracks.
- */
 void PersonTracker::cleanupIds()
 {
     std::set<Uuid> validIds;
@@ -175,11 +176,11 @@ void PersonTracker::cleanupTracks()
 {
     for (const auto& pair: m_tracker->tracks())
     {
-        const auto cvTrackId = (int64_t) pair.first;
-        if (m_tracker->isTrackForgotten((size_t) cvTrackId))
+        const auto tbmTrackId = (int64_t) pair.first;
+        if (m_tracker->isTrackForgotten((size_t) tbmTrackId))
         {
-            const cv::tbm::Track& cvTrack = pair.second;
-            const Uuid trackId = m_idMapper->get(cvTrack.first_object.object_id);
+            const tbm::Track& tbmTrack = pair.second;
+            const Uuid trackId = m_idMapper->get(tbmTrack.first_object.object_id);
             m_tracks.erase(trackId);
         }
     }
@@ -211,11 +212,11 @@ std::shared_ptr<Track> PersonTracker::getOrCreateTrack(const Uuid& trackId)
 
 void PersonTracker::copyDetectionsHistoryToTrack(
     const Frame& frame,
-    int64_t cvTrackId,
+    int64_t tbmTrackId,
     Track* track) const
 {
-    const cv::tbm::Track& cvTrack = m_tracker->tracks().at((size_t) cvTrackId);
-    for (const TrackedObject& trackedDetection: cvTrack.objects)
+    const tbm::Track& tbmTrack = m_tracker->tracks().at((size_t) tbmTrackId);
+    for (const TrackedObject& trackedDetection: tbmTrack.objects)
     {
         if ((int64_t) trackedDetection.timestamp == frame.timestampUs)
             continue;
@@ -235,15 +236,15 @@ void PersonTracker::processDetection(
     const Frame& frame,
     const std::shared_ptr<DetectionInternal>& detection)
 {
-    const int64_t cvTrackId = detection->cvTrackId;
-    TrackPtr track = getOrCreateTrack(m_idMapper->get(cvTrackId));
+    const int64_t tbmTrackId = detection->cvTrackId;
+    TrackPtr track = getOrCreateTrack(m_idMapper->get(tbmTrackId));
 
     track->addDetection(frame.timestampUs, detection->detection);
 
     const Status trackStatus = track->status();
 
     if (trackStatus == Status::started)
-        copyDetectionsHistoryToTrack(frame, cvTrackId, track.get());
+        copyDetectionsHistoryToTrack(frame, tbmTrackId, track.get());
 }
 
 void PersonTracker::processDetections(
@@ -313,37 +314,4 @@ EventList PersonTracker::generateEvents()
     return result;
 }
 
-PersonTracker::PersonReIdDescriptor::PersonReIdDescriptor(
-    std::filesystem::path modelDir,
-    LogUtils logUtils,
-    const std::shared_ptr<const Config> config):
-    m_personReId(std::make_shared<PersonReId>(
-        /*modelDir*/ modelDir,
-        /*logUtils*/ logUtils,
-        /*config*/ config))
-{
-}
-
-Size PersonTracker::PersonReIdDescriptor::size() const
-{
-    return {
-        /*_width*/ PersonReId::kChannelCount,
-        /*_height*/ 1,
-    };
-}
-
-void PersonTracker::PersonReIdDescriptor::compute(const Mat& mat, Mat& descriptor)
-{
-    m_personReId->run(mat).copyTo(descriptor);
-}
-
-void PersonTracker::PersonReIdDescriptor::compute(
-    const std::vector<Mat>& mats,
-    std::vector<Mat>& descriptors)
-{
-    descriptors.resize(mats.size());
-    for (size_t i = 0; i < mats.size(); ++i)
-        compute(mats[i], descriptors[i]);
-}
-
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

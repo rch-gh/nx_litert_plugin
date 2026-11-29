@@ -11,7 +11,7 @@
 
 #include "geometry.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 struct Event
 {
@@ -22,7 +22,7 @@ struct Event
     virtual std::string description() const { return ""; }
     virtual std::string type() const = 0;
 
-    inline static const std::string kTypePrefix = "nx.openvino_object_detection.";
+    inline static const std::string kTypePrefix = "nx.nx_litert_plugin.";
 
     int64_t timestampUs;
     bool isActive;
@@ -246,4 +246,4 @@ using PersonEventPtr = std::shared_ptr<PersonEvent>;
 using EventList = std::vector<EventPtr>;
 using PersonLostEventMap = std::map<nx::sdk::Uuid, PersonEventPtr>;
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

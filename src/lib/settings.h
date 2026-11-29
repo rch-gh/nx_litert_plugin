@@ -2,15 +2,15 @@
 
 #pragma once
 
-#define OPENVINO_OBJECT_DETECTION_SETTING_NAME_FUNCTION(namePostfix) \
+#define NX_LITERT_PLUGIN_SETTING_NAME_FUNCTION(namePostfix) \
     static auto name = [](int index) { return settingName(index, namePostfix); };
-#define OPENVINO_OBJECT_DETECTION_SETTING_DEFAULT(value) \
+#define NX_LITERT_PLUGIN_SETTING_DEFAULT(value) \
     static constexpr auto kDefault = value;
-#define OPENVINO_OBJECT_DETECTION_SETTING(namePostfix, defaultValue) \
-    OPENVINO_OBJECT_DETECTION_SETTING_NAME_FUNCTION(namePostfix) \
-    OPENVINO_OBJECT_DETECTION_SETTING_DEFAULT(defaultValue)
+#define NX_LITERT_PLUGIN_SETTING(namePostfix, defaultValue) \
+    NX_LITERT_PLUGIN_SETTING_NAME_FUNCTION(namePostfix) \
+    NX_LITERT_PLUGIN_SETTING_DEFAULT(defaultValue)
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 namespace settings {
 
@@ -28,7 +28,7 @@ static std::string settingName(int index, const std::string& name)
 
 namespace polyline {
 
-OPENVINO_OBJECT_DETECTION_SETTING_NAME_FUNCTION("Polyline")
+NX_LITERT_PLUGIN_SETTING_NAME_FUNCTION("Polyline")
 
 } // namespace polyline
 
@@ -48,49 +48,49 @@ static std::string settingName(int index, const std::string& name)
 
 namespace polygon {
 
-OPENVINO_OBJECT_DETECTION_SETTING_NAME_FUNCTION("Polygon")
+NX_LITERT_PLUGIN_SETTING_NAME_FUNCTION("Polygon")
 
 } // namespace polygon
 
 namespace entrance_detection_enabled {
 
-OPENVINO_OBJECT_DETECTION_SETTING("EntranceDetectionEnabled", true)
+NX_LITERT_PLUGIN_SETTING("EntranceDetectionEnabled", true)
 
 } // namespace entrance_detection_enabled
 
 namespace exit_detection_enabled {
 
-OPENVINO_OBJECT_DETECTION_SETTING("ExitDetectionEnabled", true)
+NX_LITERT_PLUGIN_SETTING("ExitDetectionEnabled", true)
 
 } // namespace exit_detection_enabled
 
 namespace appearance_detection_enabled {
 
-OPENVINO_OBJECT_DETECTION_SETTING("AppearanceDetectionEnabled", true)
+NX_LITERT_PLUGIN_SETTING("AppearanceDetectionEnabled", true)
 
 } // namespace appearance_detection_enabled
 
 namespace disappearance_detection_enabled {
 
-OPENVINO_OBJECT_DETECTION_SETTING("DisappearanceDetectionEnabled", true)
+NX_LITERT_PLUGIN_SETTING("DisappearanceDetectionEnabled", true)
 
 } // namespace disappearance_detection_enabled
 
 namespace loitering_detection_enabled {
 
-OPENVINO_OBJECT_DETECTION_SETTING("LoiteringDetectionEnabled", true)
+NX_LITERT_PLUGIN_SETTING("LoiteringDetectionEnabled", true)
 
 } // namespace loitering_detection_enabled
 
 namespace crossing_enabled {
 
-OPENVINO_OBJECT_DETECTION_SETTING("CrossingEnabled", true)
+NX_LITERT_PLUGIN_SETTING("CrossingEnabled", true)
 
 } // namespace crossing_enabled
 
 namespace detection_sensitivity {
 
-OPENVINO_OBJECT_DETECTION_SETTING("DetectionSensitivity", 0.5F)
+NX_LITERT_PLUGIN_SETTING("DetectionSensitivity", 0.5F)
 
 } // namespace detection_sensitivity
 
@@ -98,7 +98,7 @@ namespace loitering_detection_duration {
 
 using namespace std::literals::chrono_literals;
 
-OPENVINO_OBJECT_DETECTION_SETTING("LoiteringDetectionDuration", 10s)
+NX_LITERT_PLUGIN_SETTING("LoiteringDetectionDuration", 10s)
 
 } // namespace loitering_detection::duration
 
@@ -106,4 +106,4 @@ OPENVINO_OBJECT_DETECTION_SETTING("LoiteringDetectionDuration", 10s)
 
 } // namespace settings
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

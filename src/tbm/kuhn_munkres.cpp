@@ -8,33 +8,44 @@
 #include <limits>
 #include <vector>
 
-KuhnMunkres::KuhnMunkres() : n_() {}
+namespace tbm {
 
-std::vector<size_t> KuhnMunkres::Solve(const cv::Mat& dissimilarity_matrix) {
-    CV_Assert(dissimilarity_matrix.type() == CV_32F);
-    double min_val;
-    cv::minMaxLoc(dissimilarity_matrix, &min_val);
-    CV_Assert(min_val >= 0);
+KuhnMunkres::KuhnMunkres() : n_(0) {}
+
+std::vector<size_t> KuhnMunkres::Solve(const Mat& dissimilarity_matrix) {
+    TBM_CHECK(dissimilarity_matrix.dtype == DataType::F32 && dissimilarity_matrix.channels == 1);
+    if (dissimilarity_matrix.rows == 1 && dissimilarity_matrix.cols == 1) {
+        TBM_CHECK(dissimilarity_matrix.at<float>(0, 0) >= 0.0f);
+        return {0};
+    }
+    float min_val = std::numeric_limits<float>::max();
+    for (int i = 0; i < dissimilarity_matrix.rows; ++i) {
+        const float* ptr = dissimilarity_matrix.ptr<float>(i);
+        for (int j = 0; j < dissimilarity_matrix.cols; ++j) {
+            min_val = std::min(min_val, ptr[j]);
+        }
+    }
+    TBM_CHECK(min_val >= 0.0f);
 
     n_ = std::max(dissimilarity_matrix.rows, dissimilarity_matrix.cols);
-    dm_ = cv::Mat(n_, n_, CV_32F, cv::Scalar(0));
-    marked_ = cv::Mat(n_, n_, CV_8S, cv::Scalar(0));
-    points_ = std::vector<cv::Point>(n_ * 2);
+    dm_ = Mat(n_, n_, DataType::F32, 1);
+    marked_ = Mat(n_, n_, DataType::S8, 1);
+    points_ = std::vector<Point>(n_ * 2);
 
-    dissimilarity_matrix.copyTo(dm_(
-            cv::Rect(0, 0, dissimilarity_matrix.cols, dissimilarity_matrix.rows)));
+    Mat dm_sub = dm_(Rect(0, 0, dissimilarity_matrix.cols, dissimilarity_matrix.rows));
+    dissimilarity_matrix.copyTo(dm_sub);
 
     is_row_visited_ = std::vector<int>(n_, 0);
     is_col_visited_ = std::vector<int>(n_, 0);
 
     Run();
 
-    std::vector<size_t> results(static_cast<size_t>(marked_.rows), static_cast<size_t>(-1));
-    for (int i = 0; i < marked_.rows; i++) {
-        const auto ptr = marked_.ptr<char>(i);
+    std::vector<size_t> results(static_cast<size_t>(dissimilarity_matrix.rows), static_cast<size_t>(-1));
+    for (int i = 0; i < dissimilarity_matrix.rows; i++) {
+        const auto ptr = marked_.ptr<int8_t>(i);
         for (int j = 0; j < marked_.cols; j++) {
             if (ptr[j] == kStar) {
-                results[i] = j;
+                results[i] = static_cast<size_t>(j);
             }
         }
     }
@@ -47,7 +58,7 @@ void KuhnMunkres::TrySimpleCase() {
 
     for (int row = 0; row < n_; row++) {
         auto ptr = dm_.ptr<float>(row);
-        auto marked_ptr = marked_.ptr<char>(row);
+        auto marked_ptr = marked_.ptr<int8_t>(row);
         auto min_val = *std::min_element(ptr, ptr + n_);
         for (int col = 0; col < n_; col++) {
             ptr[col] -= min_val;
@@ -63,7 +74,7 @@ void KuhnMunkres::TrySimpleCase() {
 bool KuhnMunkres::CheckIfOptimumIsFound() {
     int count = 0;
     for (int i = 0; i < n_; i++) {
-        const auto marked_ptr = marked_.ptr<char>(i);
+        const auto marked_ptr = marked_.ptr<int8_t>(i);
         for (int j = 0; j < n_; j++) {
             if (marked_ptr[j] == kStar) {
                 is_col_visited_[j] = 1;
@@ -71,20 +82,19 @@ bool KuhnMunkres::CheckIfOptimumIsFound() {
             }
         }
     }
-
     return count >= n_;
 }
 
-cv::Point KuhnMunkres::FindUncoveredMinValPos() {
+Point KuhnMunkres::FindUncoveredMinValPos() {
     auto min_val = std::numeric_limits<float>::max();
-    cv::Point min_val_pos(-1, -1);
+    Point min_val_pos(-1, -1);
     for (int i = 0; i < n_; i++) {
         if (!is_row_visited_[i]) {
             auto dm_ptr = dm_.ptr<float>(i);
             for (int j = 0; j < n_; j++) {
                 if (!is_col_visited_[j] && dm_ptr[j] < min_val) {
                     min_val = dm_ptr[j];
-                    min_val_pos = cv::Point(j, i);
+                    min_val_pos = Point(j, i);
                 }
             }
         }
@@ -102,18 +112,18 @@ void KuhnMunkres::UpdateDissimilarityMatrix(float val) {
     }
 }
 
-int KuhnMunkres::FindInRow(int row, int what) {
+int KuhnMunkres::FindInRow(int row, int8_t what) {
     for (int j = 0; j < n_; j++) {
-        if (marked_.at<char>(row, j) == what) {
+        if (marked_.at<int8_t>(row, j) == what) {
             return j;
         }
     }
     return -1;
 }
 
-int KuhnMunkres::FindInCol(int col, int what) {
+int KuhnMunkres::FindInCol(int col, int8_t what) {
     for (int i = 0; i < n_; i++) {
-        if (marked_.at<char>(i, col) == what) {
+        if (marked_.at<int8_t>(i, col) == what) {
             return i;
         }
     }
@@ -129,7 +139,7 @@ void KuhnMunkres::Run() {
             if (min_val > 0) {
                 UpdateDissimilarityMatrix(min_val);
             } else {
-                marked_.at<char>(point.y, point.x) = kPrime;
+                marked_.at<int8_t>(point.y, point.x) = kPrime;
                 int col = FindInRow(point.y, kStar);
                 if (col >= 0) {
                     is_row_visited_[point.y] = 1;
@@ -142,27 +152,34 @@ void KuhnMunkres::Run() {
                         int row = FindInCol(points_[count].x, kStar);
                         if (row >= 0) {
                             count++;
-                            points_[count] = cv::Point(points_[count - 1].x, row);
+                            points_[count] = Point(points_[count - 1].x, row);
                             int col1 = FindInRow(points_[count].y, kPrime);
                             count++;
-                            points_[count] = cv::Point(col1, points_[count - 1].y);
+                            points_[count] = Point(col1, points_[count - 1].y);
                         } else {
                             break;
                         }
                     }
 
                     for (int i = 0; i < count + 1; i++) {
-                        auto& mark = marked_.at<char>(points_[i].y, points_[i].x);
+                        auto& mark = marked_.at<int8_t>(points_[i].y, points_[i].x);
                         mark = mark == kStar ? 0 : kStar;
                     }
 
                     is_row_visited_ = std::vector<int>(n_, 0);
                     is_col_visited_ = std::vector<int>(n_, 0);
 
-                    marked_.setTo(0, marked_ == kPrime);
+                    for (int i = 0; i < n_; ++i) {
+                        auto* p = marked_.ptr<int8_t>(i);
+                        for (int j = 0; j < n_; ++j) {
+                            if (p[j] == kPrime) p[j] = 0;
+                        }
+                    }
                     break;
                 }
             }
         }
     }
 }
+
+} // namespace tbm

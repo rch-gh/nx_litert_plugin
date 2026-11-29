@@ -15,9 +15,10 @@
 #include <nx/sdk/uuid.h>
 
 #include "device_agent.h"
-#include "lib/openvino_object_detection_analytics_plugin_ini.h"
+#include "lib/network.h"
+#include "lib/nx_litert_plugin_ini.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 using namespace nx::sdk;
 using namespace nx::sdk::analytics;
@@ -166,16 +167,72 @@ std::string Engine::manifestString() const noexcept
         } },
     };
 
+    const bool edgeTpuAvailable = isUsbEdgeTpuAvailable();
+    Json::array acceleratorRange = { "cpu" };
+    Json::object acceleratorCaptions = {
+        { "cpu", "CPU" },
+    };
+    if (edgeTpuAvailable)
+    {
+        acceleratorRange.push_back("edgetpu");
+        acceleratorCaptions["edgetpu"] = "USB Coral EdgeTPU";
+    }
+
     const auto objectDetection = Json::object {
         { "type", "GroupBox" },
         { "caption", "Object Detection" },
         { "items", Json::array {
             Json::object {
+                { "type", "ComboBox" },
+                { "name", "modelType" },
+                { "caption", "Model Architecture" },
+                { "description", "LiteRT (.tflite) object detection model architecture." },
+                { "defaultValue", "ssd_mobiledet" },
+                { "range", Json::array { "ssd_mobiledet", "yolov8", "yolo26n" } },
+                { "itemCaptions", Json::object {
+                    { "ssd_mobiledet", "SSD MobileDet (COCO)" },
+                    { "yolov8", "YOLOv8-ReLU6" },
+                    { "yolo26n", "YOLO26n" },
+                } },
+            },
+            Json::object {
+                { "type", "ComboBox" },
+                { "name", "accelerator" },
+                { "caption", "Accelerator" },
+                { "description", edgeTpuAvailable
+                    ? "Inference backend: CPU (default) or USB Coral EdgeTPU."
+                    : "Inference backend: CPU (default). No USB Coral EdgeTPU detected." },
+                { "defaultValue", "cpu" },
+                { "range", acceleratorRange },
+                { "itemCaptions", acceleratorCaptions },
+            },
+            edgeTpuAvailable ? Json::object {
+                { "type", "ComboBox" },
+                { "name", "edgetpuPerformance" },
+                { "caption", "EdgeTPU Performance" },
+                { "description", "Operating frequency / power level for USB Coral EdgeTPU." },
+                { "defaultValue", D::kEdgeTpuPerformance },
+                { "range", Json::array { "Max", "High", "Medium", "Low" } },
+            } : Json::object {
+                { "type", "TextField" },
+                { "name", "edgetpuPerformance" },
+                { "caption", "EdgeTPU Performance" },
+                { "description", "Unused when USB Coral EdgeTPU is not present." },
+                { "defaultValue", D::kEdgeTpuPerformance },
+            },
+            Json::object {
+                { "type", "TextField" },
+                { "name", "modelFile" },
+                { "caption", "Custom Model File (optional)" },
+                { "description", "Optional .tflite filename (relative to plugin dir) or absolute path." },
+                { "defaultValue", "" },
+            },
+            Json::object {
                 { "type", "SpinBox" },
-                { "caption", "Person Confidence (%)" },
+                { "caption", "Detection Confidence (%)" },
                 { "description",
-                  "With this or greater percentage of confidence, the object "
-                  "is identified as a person. "},
+                  "With this or greater percentage of confidence, an object "
+                  "(person, vehicle, or animal) is detected."},
                 { "name", "minDetectionConfidence" },
                 { "defaultValue",
                   (int) round((double) D::kMinDetectionConfidence * 100) },
@@ -184,15 +241,45 @@ std::string Engine::manifestString() const noexcept
             },
             Json::object {
                 { "type", "SpinBox" },
-                { "caption", "Detection Frequency (fps)" },
+                { "caption", "Max Inference FPS" },
                 { "description",
-                  "Changing this value alters how often the detection runs."
-                  "<br>A higher value will improve performance but can cause "
-                  "inaccuracies." },
+                  "Maximum inference rate per camera (fps). When lower than the stream FPS, "
+                  "frames are evenly interleaved and tracked between detections." },
                 { "name", "detectionFrequencyFps" },
                 { "defaultValue", D::kDetectionFrequencyFps },
                 { "minValue", 1 },
                 { "maxValue", 100 },
+            },
+            Json::object {
+                { "type", "SpinBox" },
+                { "caption", "Min Motion Threshold (%)" },
+                { "description",
+                  "Minimum percentage of motion grid cells required to trigger inference. "
+                  "Helps ignore minor background noise."},
+                { "name", "minMotionPercentage" },
+                { "defaultValue", (int) D::kMinMotionPercentage },
+                { "minValue", 0 },
+                { "maxValue", 100 },
+            },
+            Json::object {
+                { "type", "SpinBox" },
+                { "caption", "Max Motion Threshold (%)" },
+                { "description",
+                  "Maximum percentage of motion grid cells allowed to trigger inference. "
+                  "Helps ignore scene-wide motion such as rain, snow, or lighting shifts."},
+                { "name", "maxMotionPercentage" },
+                { "defaultValue", (int) D::kMaxMotionPercentage },
+                { "minValue", 1 },
+                { "maxValue", 100 },
+            },
+            Json::object {
+                { "type", "CheckBox" },
+                { "caption", "Detect Only Inside Configured ROIs" },
+                { "description",
+                  "When enabled and at least one Line or Area ROI is configured, "
+                  "ignore motion outside the configured ROI bounds."},
+                { "name", "detectOnlyInRois" },
+                { "defaultValue", false },
             },
         } },
     };
@@ -216,7 +303,7 @@ std::string Engine::manifestString() const noexcept
     };
 
     const Json manifestJson = Json::object {
-        { "capabilities", "needUncompressedVideoFrames_bgr" },
+        { "capabilities", "needUncompressedVideoFrames_yuv420" },
         { "streamTypeFilter", "motion|uncompressedVideo" },
         { "preferredStream", "secondary" },
         { "deviceAgentSettingsModel", Json::object {
@@ -247,19 +334,17 @@ std::string Engine::manifestString() const noexcept
     return manifestJson.dump();
 }
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin
 
 namespace {
 
 static const std::string kPluginManifest = R"json(
 {
-    "id": "nx.openvino_object_detection",
-    "name": "OpenVINO Object Detection",
+    "id": "nx.nx_litert_plugin",
+    "name": "LiteRT Object Detection",
     "description": ")json"
-        "This is an example open-source plugin demonstrating people detection and tracking. It "
-        "may or may not fulfil the requirements of the particular video management system in "
-        "terms of reliability and detection quality - use at your own risk. It is based on "
-        "OpenVINO technology by Intel, and runs on Intel processors only."
+        "This is an open-source plugin demonstrating people, vehicle, and animal detection "
+        "and tracking using LiteRT and libyuv."
         R"json(",
     "version": "1.0.0"
 })json";
@@ -272,6 +357,6 @@ extern "C" NX_PLUGIN_API nx::sdk::IIntegration* createNxPlugin()
         kPluginManifest,
         [](nx::sdk::analytics::Integration* integration)
         {
-            return new nx::vms_server_plugins::analytics::openvino_object_detection::Engine(integration);
+            return new nx::vms_server_plugins::analytics::nx_litert_plugin::Engine(integration);
         });
 }

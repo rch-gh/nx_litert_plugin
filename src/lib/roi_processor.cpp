@@ -6,8 +6,6 @@
 #include <vector>
 #include <unordered_set>
 
-#include <boost/geometry/strategies/strategies.hpp>
-
 #define NX_PRINT_PREFIX (this->logUtils.printPrefix)
 #include <nx/kit/debug.h>
 #include <nx/kit/utils.h>
@@ -17,9 +15,9 @@
 
 #include "config.h"
 #include "exceptions.h"
-#include "openvino_object_detection_analytics_plugin_ini.h"
+#include "nx_litert_plugin_ini.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 using namespace std::chrono;
 
@@ -45,6 +43,9 @@ RoiProcessor::Result RoiProcessor::run(
     const EventList& events,
     bool analyzeOnlyForDisappearanceInAreaDetectedEvents)
 {
+    if (!m_config || (m_config->lines.empty() && m_config->areas.empty()))
+        return {};
+
     try
     {
         using namespace std::chrono;
@@ -115,10 +116,8 @@ EventList RoiProcessor::lineCrossedDetection(const TrackList& tracks)
                 continue;
 
             const Line trackLine = Line{
-                bg::return_centroid<Point>(
-                track->detections[detectionIndex - 1]->boundingBox),
-                bg::return_centroid<Point>(
-                track->detections[detectionIndex]->boundingBox),
+                returnCentroid(track->detections[detectionIndex - 1]->boundingBox),
+                returnCentroid(track->detections[detectionIndex]->boundingBox),
             };
 
             for (const auto& roiLine: m_config->lines)
@@ -144,7 +143,7 @@ EventList RoiProcessor::lineCrossedDetection(const TrackList& tracks)
                 {
                     const Rect lastDetectionBoundingBox =
                         track->detections[detectionIndex]->boundingBox;
-                    if (!bg::intersects(lastDetectionBoundingBox, roiLine->value))
+                    if (!intersects(lastDetectionBoundingBox, roiLine->value))
                         linesCrossed.erase(roiLine);
                 }
             }
@@ -159,9 +158,9 @@ EventList RoiProcessor::lineCrossedDetection(const TrackList& tracks)
 bool RoiProcessor::objectIntersectedArea(const Line& centerMovement, const RoiAreaPtr& area)
 {
     const Line areaCenterLine = linePerpendicular(centerMovement, area->getCentroid());
-    const boost::optional<Point> intersection =
+    const std::optional<Point> intersection =
         lineSegmentIntersectionPoint(areaCenterLine, centerMovement);
-    return intersection && bg::within(intersection.value(), area->value);
+    return intersection && within(intersection.value(), area->value);
 }
 
 RoiProcessor::AreaState RoiProcessor::newInstantState(
@@ -208,7 +207,7 @@ EventPtr RoiProcessor::generateAreaCrossedEvent(
     if (track->detections.empty())
         return {};
 
-    auto lastDetectionCenter = bg::return_centroid<Point>(
+    auto lastDetectionCenter = returnCentroid(
        track->detections[detectionIndex]->boundingBox);
 
     if (!areaContext.detectionBoundingBoxCenterBeforeAreaEnter)
@@ -387,7 +386,7 @@ EventList RoiProcessor::monitorArea(const TrackList& tracks)
                                 areaContext.filteredState == AreaState::entered)
                             {
                                 areaContext.detectionBoundingBoxCenterBeforeAreaEnter =
-                                    bg::return_centroid<Point>(
+                                    returnCentroid(
                                     track->detections[detectionIndex - 1]->boundingBox);
                             }
                             else if (areaContext.filteredState == AreaState::exited ||
@@ -482,6 +481,14 @@ RoiProcessor::Result RoiProcessor::runImpl(
     const EventList& events,
     bool analyzeOnlyForDisappearanceInAreaDetectedEvents)
 {
+    if (m_config->lines.empty() &&
+        m_config->areas.empty() &&
+        m_tracksContexts.empty() &&
+        !m_loiteringStartTimestampUs)
+    {
+        return {};
+    }
+
     EventList result = generateDisappearanceInAreaAndLoiteringFinishEvents(events);
 
     if (analyzeOnlyForDisappearanceInAreaDetectedEvents)
@@ -531,4 +538,4 @@ std::chrono::microseconds RoiProcessor::IntervalCalculator::duration() const
         microseconds(m_lastTimestamp - m_lastIntervalStartTimestampUs);
 }
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

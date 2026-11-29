@@ -6,7 +6,7 @@
 #include <memory>
 #include <vector>
 
-#include <boost/optional.hpp>
+#include <optional>
 
 #include <nx/sdk/analytics/rect.h>
 #include <nx/sdk/uuid.h>
@@ -16,7 +16,7 @@
 #include "geometry.h"
 #include "status.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 class Track
 {
@@ -48,4 +48,4 @@ using TrackPtr = std::shared_ptr<Track>;
 using TrackList = std::vector<TrackPtr>;
 using TrackMap = std::map</*trackId*/ const nx::sdk::Uuid, /*track*/ TrackPtr>;
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

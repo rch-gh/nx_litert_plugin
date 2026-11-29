@@ -4,11 +4,11 @@
 
 #include <nx/kit/ini_config.h>
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 struct Ini: public nx::kit::IniConfig
 {
-    Ini(): IniConfig("openvino_object_detection_analytics_plugin.ini") { reload(); }
+    Ini(): IniConfig("nx_litert_plugin.ini") { reload(); }
 
     NX_INI_FLAG(1, enableOutput, "");
 };
@@ -19,4 +19,4 @@ inline Ini& ini()
     return ini;
 }
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

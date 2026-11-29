@@ -2,14 +2,30 @@
 
 #pragma once
 
-#include <opencv2/core/core.hpp>
-#include <nx/sdk/analytics/i_uncompressed_video_frame.h>
+#include <cstdint>
+#include <utility>
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+#include <nx/sdk/analytics/i_uncompressed_video_frame.h>
+#include <tbm/tbm_types.hpp>
+
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
+
+struct NormalizedCropRoi
+{
+    float xMin = 0.0F;
+    float yMin = 0.0F;
+    float xMax = 1.0F;
+    float yMax = 1.0F;
+
+    bool isFullFrame() const
+    {
+        return xMin <= 0.0F && yMin <= 0.0F && xMax >= 1.0F && yMax >= 1.0F;
+    }
+};
 
 /**
- * Struct for storing frame data and cv::Mat. Note, there is no copying image data in all
- * constructors.
+ * Non-owning view of a YUV420 (I420) video frame.
+ * `mat` wraps the Y (luma) plane for lightweight grayscale tracking in tbm.
  */
 struct Frame
 {
@@ -17,7 +33,14 @@ struct Frame
     const int height;
     const int64_t timestampUs;
     const int64_t index;
-    const cv::Mat cvMat;
+    const tbm::Mat mat;
+    const uint8_t* const yData;
+    const int yStride;
+    const uint8_t* const uData;
+    const int uStride;
+    const uint8_t* const vData;
+    const int vStride;
+    NormalizedCropRoi motionRoi;
 
 public:
     Frame(const nx::sdk::analytics::IUncompressedVideoFrame* frame, int64_t index):
@@ -25,24 +48,21 @@ public:
         height(frame->height()),
         timestampUs(frame->timestampUs()),
         index(index),
-        cvMat({
-            /*_rows*/ height,
-            /*_cols*/ width,
-            /*_type*/ CV_8UC3, //< BGR color space (default for OpenCV)
-            /*_data*/ (void*) frame->data(0),
-            /*_step*/ (size_t) frame->lineSize(0),
-        })
-    {
-    }
-
-    Frame(cv::Mat mat, int64_t timestampUs, int64_t index):
-        width(mat.cols),
-        height(mat.rows),
-        timestampUs(timestampUs),
-        index(index),
-        cvMat(mat)
+        mat(
+            /*rows*/ height,
+            /*cols*/ width,
+            /*dtype*/ tbm::DataType::U8,
+            /*channels*/ 1, //< Y (luma) plane from YUV420
+            /*ext_data*/ (void*) frame->data(0),
+            /*ext_step*/ (size_t) frame->lineSize(0)),
+        yData(reinterpret_cast<const uint8_t*>(frame->data(0))),
+        yStride(frame->lineSize(0)),
+        uData(reinterpret_cast<const uint8_t*>(frame->data(1))),
+        uStride(frame->lineSize(1)),
+        vData(reinterpret_cast<const uint8_t*>(frame->data(2))),
+        vStride(frame->lineSize(2))
     {
     }
 };
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

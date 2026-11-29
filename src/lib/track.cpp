@@ -4,7 +4,7 @@
 
 #include "detection.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 Track::Track(const nx::sdk::Uuid& id, int maxDetectionCount):
     m_id(id),
@@ -70,4 +70,4 @@ void Track::finish()
     }));
 }
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

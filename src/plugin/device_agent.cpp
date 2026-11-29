@@ -2,13 +2,12 @@
 
 #include "device_agent.h"
 
+#include <bit>
 #include <chrono>
-#include <string>
-#include <system_error>
-#include <optional>
-
-#include <boost/predef.h>
 #include <filesystem>
+#include <optional>
+#include <string>
+#include <optional>
 
 #define NX_PRINT_PREFIX (this->logUtils.printPrefix)
 #include <nx/kit/debug.h>
@@ -25,79 +24,17 @@
 #include "lib/config.h"
 #include "lib/exceptions.h"
 #include "lib/geometry.h"
-#include "lib/openvino_object_detection_analytics_plugin_ini.h"
+#include "lib/nx_litert_plugin_ini.h"
 #include "lib/best_shot.h"
 #include "lib/settings.h"
 
-#if BOOST_OS_WINDOWS
-    #define WIN32_LEAN_AND_MEAN
-    #if _WIN32_WINNT < 0x0502
-        #define _WIN32_WINNT 0x0502
-    #endif
-    #include <windows.h>
-#endif
-
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 using namespace nx::sdk;
 using namespace nx::sdk::analytics;
 
 using namespace std::chrono;
 using namespace std::string_literals;
-
-namespace {
-#if BOOST_OS_WINDOWS
-    class DllDirectorySetter
-    {
-    public:
-        explicit DllDirectorySetter(std::filesystem::path const& newPath)
-        {
-            std::wstring oldPath(MAX_PATH, L'\0');
-            while (true)
-            {
-                std::size_t size = GetDllDirectoryW(oldPath.size(), oldPath.data());
-                if (size == 0) {
-                    if (DWORD errCode = GetLastError())
-                        throw std::system_error(errCode, std::system_category(),
-                            "GetDllDirectoryW failed");
-                    break;
-                }
-
-                if (size <= oldPath.size())
-                {
-                    oldPath.resize(size);
-                    m_oldPath = oldPath;
-                    break;
-                }
-
-                oldPath.resize(size + 1);
-            }
-
-            if (!SetDllDirectoryW(newPath.c_str()))
-                throw std::system_error(GetLastError(), std::system_category(),
-                    "SetDllDirectoryW("s + newPath.string() + ") failed"s);
-        }
-
-        ~DllDirectorySetter() noexcept(false)
-        {
-            if (!SetDllDirectoryW(m_oldPath ? m_oldPath->c_str() : nullptr))
-                throw std::system_error(GetLastError(), std::system_category(),
-                    "SetDllDirectoryW("s + (m_oldPath ? m_oldPath->string() : "nullptr") + ") failed"s);
-        }
-
-    private:
-        std::optional<std::filesystem::path> m_oldPath;
-    };
-#else
-    class DllDirectorySetter
-    {
-    public:
-        explicit DllDirectorySetter(std::filesystem::path const& /*newPath*/)
-        {
-        }
-    };
-#endif // BOOST_OS_WINDOWS
-} // namespace
 
 Ptr<ObjectMetadataPacket> convertDetectionsToObjectMetadataPacket(
     const DetectionList& detections,
@@ -112,10 +49,15 @@ Ptr<ObjectMetadataPacket> convertDetectionsToObjectMetadataPacket(
     {
         const auto objectMetadata = makePtr<ObjectMetadata>();
 
-        objectMetadata->setBoundingBox(convertBoostRectToNxRect(detection->boundingBox));
+        objectMetadata->setBoundingBox(convertRectToNxRect(detection->boundingBox));
         objectMetadata->setConfidence(detection->confidence);
         objectMetadata->setTrackId(detection->trackId);
-        objectMetadata->setTypeId(kPersonObjectType);
+        objectMetadata->setTypeId(detection->objectTypeId);
+        if (!detection->subType.empty())
+        {
+            objectMetadata->addAttribute(makePtr<Attribute>(
+                IAttribute::Type::string, "Type", detection->subType));
+        }
 
         objectMetadataPacket->addItem(objectMetadata);
     }
@@ -127,12 +69,13 @@ Ptr<ObjectMetadataPacket> convertDetectionsToObjectMetadataPacket(
 MetadataPacketList convertBestShotsToMetadataPacketList(const BestShotList& bestShots)
 {
     MetadataPacketList result;
+    result.reserve(bestShots.size());
     for (const std::shared_ptr<BestShot>& bestShot: bestShots)
     {
         auto objectTrackBestShotPacket = makePtr<ObjectTrackBestShotPacket>(
             bestShot->trackId,
             bestShot->timestampUs,
-            convertBoostRectToNxRect(bestShot->boundingBox)
+            convertRectToNxRect(bestShot->boundingBox)
         );
         result.push_back(objectTrackBestShotPacket);
     }
@@ -145,6 +88,7 @@ MetadataPacketList convertEventsToEventMetadataPackets(const EventList& events)
         return {};
 
     MetadataPacketList eventMetadataPackets;
+    eventMetadataPackets.reserve(events.size());
 
     for (const EventPtr& event: events)
     {
@@ -170,6 +114,7 @@ MetadataPacketList convertObjectDetectionResultToMetadataPacketList(
     int64_t timestampUs)
 {
     MetadataPacketList result;
+    result.reserve(bestShots.size());
 
     const Ptr<IMetadataPacket> objectMetadataPacket = convertDetectionsToObjectMetadataPacket(
         objectDetectionResult.detections,
@@ -268,6 +213,24 @@ R"json(
             "attributes": []
         },
         {
+            "objectTypeId": ")json" + kVehicleObjectType + R"json(",
+            "attributes": [
+                {
+                    "name": "Type",
+                    "type": "String"
+                }
+            ]
+        },
+        {
+            "objectTypeId": ")json" + kAnimalObjectType + R"json(",
+            "attributes": [
+                {
+                    "name": "Type",
+                    "type": "String"
+                }
+            ]
+        },
+        {
             "eventTypeId": ")json" + PersonDetected::kType + R"json("
         },
          {
@@ -304,7 +267,6 @@ R"json(
 Result<const ISettingsResponse*> DeviceAgent::settingsReceived()
 {
     try {
-        DllDirectorySetter dllDirecorySetter(m_engine->pluginHomeDir());
         parseSettings();
     } catch (std::exception const &e) {
         return error(ErrorCode::internalError, e.what());
@@ -355,31 +317,193 @@ void DeviceAgent::pushMetadataPackets(const MetadataPacketList& metadataPackets)
     }
 }
 
-bool DeviceAgent::needToDetectObjects(const IUncompressedVideoFrame *nxFrame) const noexcept
-{
-    if (m_frameIndex % m_config->objectDetectionPeriod > 0)
-        return false;
+namespace {
 
-    if (m_isExponentialBackoffActive &&
-        m_frameIndex % (int) m_exponentialBackoffObjectDetectionPeriod == 0)
-        return true;
+std::optional<NormalizedCropRoi> computeConfiguredRoiBounds(const Config& config) noexcept
+{
+    if (!config.detectOnlyInRois || (config.lines.empty() && config.areas.empty()))
+        return std::nullopt;
+
+    NormalizedCropRoi bounds{1.0F, 1.0F, 0.0F, 0.0F};
+    auto expand = [&](Point p) {
+        bounds.xMin = std::min(bounds.xMin, std::clamp(p.x(), 0.0F, 1.0F));
+        bounds.yMin = std::min(bounds.yMin, std::clamp(p.y(), 0.0F, 1.0F));
+        bounds.xMax = std::max(bounds.xMax, std::clamp(p.x(), 0.0F, 1.0F));
+        bounds.yMax = std::max(bounds.yMax, std::clamp(p.y(), 0.0F, 1.0F));
+    };
+    for (const auto& line : config.lines)
+    {
+        for (const Point& p : line->value)
+            expand(p);
+    }
+    for (const auto& area : config.areas)
+    {
+        for (const Point& p : area->value.vertices)
+            expand(p);
+    }
+    if (bounds.xMax <= bounds.xMin || bounds.yMax <= bounds.yMin)
+        return std::nullopt;
+    return bounds;
+}
+
+float calcMotionStats(
+    const IMotionMetadataPacket* motionPacket,
+    const std::optional<NormalizedCropRoi>& roiFilter,
+    NormalizedCropRoi* outRoi,
+    std::vector<uint8_t>* outMask) noexcept
+{
+    const int rows = motionPacket->rowCount();
+    const int cols = motionPacket->columnCount();
+    const int totalCells = rows * cols;
+    if (totalCells <= 0)
+        return 0.0F;
+
+    int startCol = 0;
+    int endCol = cols - 1;
+    int startRow = 0;
+    int endRow = rows - 1;
+    if (roiFilter)
+    {
+        startCol = std::clamp(static_cast<int>(std::floor(roiFilter->xMin * cols)), 0, cols - 1);
+        endCol = std::clamp(static_cast<int>(std::ceil(roiFilter->xMax * cols)) - 1, startCol, cols - 1);
+        startRow = std::clamp(static_cast<int>(std::floor(roiFilter->yMin * rows)), 0, rows - 1);
+        endRow = std::clamp(static_cast<int>(std::ceil(roiFilter->yMax * rows)) - 1, startRow, rows - 1);
+    }
+
+    int motionCells = 0;
+    int minCol = cols;
+    int minRow = rows;
+    int maxCol = -1;
+    int maxRow = -1;
+
+    const uint8_t* data = motionPacket->motionData();
+    const int dataSize = motionPacket->motionDataSize();
+    const int fullBytes = totalCells / 8;
+    const int remBits = totalCells % 8;
+    const int maskBytes = fullBytes + (remBits > 0 ? 1 : 0);
+
+    if (outMask)
+        outMask->assign(static_cast<size_t>(maskBytes), 0);
+
+    if (!outRoi && !roiFilter && data && dataSize >= maskBytes)
+    {
+        for (int i = 0; i < fullBytes; ++i)
+        {
+            motionCells += std::popcount(data[i]);
+            if (outMask)
+                (*outMask)[i] = data[i];
+        }
+        if (remBits > 0)
+        {
+            const uint8_t mask = static_cast<uint8_t>((1u << remBits) - 1u);
+            const uint8_t tail = static_cast<uint8_t>(data[fullBytes] & mask);
+            motionCells += std::popcount(tail);
+            if (outMask)
+                (*outMask)[fullBytes] = tail;
+        }
+    }
+    else
+    {
+        for (int c = startCol; c <= endCol; ++c)
+        {
+            for (int r = startRow; r <= endRow; ++r)
+            {
+                if (motionPacket->isMotionAt(c, r))
+                {
+                    ++motionCells;
+                    minCol = std::min(minCol, c);
+                    minRow = std::min(minRow, r);
+                    maxCol = std::max(maxCol, c);
+                    maxRow = std::max(maxRow, r);
+                    if (outMask)
+                    {
+                        const int bitIdx = rows * c + r;
+                        (*outMask)[bitIdx / 8] |= static_cast<uint8_t>(1u << (bitIdx % 8));
+                    }
+                }
+            }
+        }
+    }
+
+    if (outRoi)
+    {
+        if (motionCells > 0 && maxCol >= minCol && maxRow >= minRow)
+        {
+            // Pad by 1 grid cell on each side so partially overlapping objects are included.
+            const int padMinCol = std::max(0, minCol - 1);
+            const int padMinRow = std::max(0, minRow - 1);
+            const int padMaxCol = std::min(cols - 1, maxCol + 1);
+            const int padMaxRow = std::min(rows - 1, maxRow + 1);
+            *outRoi = {
+                static_cast<float>(padMinCol) / static_cast<float>(cols),
+                static_cast<float>(padMinRow) / static_cast<float>(rows),
+                static_cast<float>(padMaxCol + 1) / static_cast<float>(cols),
+                static_cast<float>(padMaxRow + 1) / static_cast<float>(rows),
+            };
+        }
+        else
+        {
+            *outRoi = {};
+        }
+    }
+
+    return (static_cast<float>(motionCells) / static_cast<float>(totalCells)) * 100.0F;
+}
+
+} // namespace
+
+bool DeviceAgent::needToDetectObjects(
+    const IUncompressedVideoFrame *nxFrame,
+    NormalizedCropRoi* outMotionRoi,
+    std::vector<uint8_t>* outMotionMask,
+    bool* outResetMotionHistory) const noexcept
+{
+    const int64_t timestampUs = nxFrame->timestampUs();
+    if (m_nextInferenceTimestampUs > 0 && timestampUs < m_nextInferenceTimestampUs)
+        return false;
 
     const Ptr<IList<IMetadataPacket>> metadataPacketList = nxFrame->metadataList();
     if (!metadataPacketList)
+    {
+        if (outResetMotionHistory) *outResetMotionHistory = true;
         return false;
+    }
 
     const int metadataPacketCount = metadataPacketList->count();
     if (metadataPacketCount == 0)
+    {
+        if (outResetMotionHistory) *outResetMotionHistory = true;
         return false;
+    }
 
     for (int i = 0; i < metadataPacketCount; ++i)
     {
         const auto metadataPacket = metadataPacketList->at(i);
         const auto motionPacket = metadataPacket->queryInterface<IMotionMetadataPacket>();
         if (motionPacket)
-            return !motionPacket->isEmpty();
+        {
+            if (motionPacket->isEmpty())
+            {
+                if (outResetMotionHistory) *outResetMotionHistory = true;
+                return false;
+            }
+            const float motionPct = calcMotionStats(
+                motionPacket.get(), m_configuredRoiBounds, outMotionRoi, outMotionMask);
+            if (motionPct <= 0.0F ||
+                motionPct < m_config->minMotionPercentage ||
+                motionPct > m_config->maxMotionPercentage)
+            {
+                if (outResetMotionHistory) *outResetMotionHistory = true;
+                return false;
+            }
+            if (outMotionMask && !m_previousMotionMask.empty() && *outMotionMask == m_previousMotionMask)
+                return false;
+
+            return true;
+        }
     }
 
+    if (outResetMotionHistory) *outResetMotionHistory = true;
     return false;
 }
 
@@ -398,14 +522,19 @@ void DeviceAgent::updateConfigOnFpsChange(const Frame& frame)
         m_fps = fps;
         m_objectDetectionProcessor->setFps(fps);
         Config newConfig(*m_config);
-        newConfig.objectDetectionPeriod = calcObjectDetectionPeriod();
+        newConfig.fps = fps;
         m_config = std::make_shared<const Config>(newConfig);
-        m_exponentialBackoffObjectDetectionPeriod = (float) m_config->objectDetectionPeriod;
     }
 }
 
 void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexcept
 {
+    if (!nxFrame || nxFrame->width() <= 0 || nxFrame->height() <= 0 ||
+        nxFrame->planeCount() < 3 || !m_objectDetectionProcessor)
+    {
+        return;
+    }
+
     ++m_frameIndex;
 
     Frame frame(nxFrame.get(), m_frameIndex);
@@ -413,14 +542,87 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
     if (m_frameIndex == 0)
         m_fpsChangeTimestampUs = frame.timestampUs;
 
-    if (m_config)
+    bool skipFpsStats = false;
+    if (m_lastFrameTimestampUs)
+    {
+        const int64_t gapUs = frame.timestampUs - *m_lastFrameTimestampUs;
+        const int64_t expectedFrameIntervalUs = std::max<int64_t>(
+            1LL, static_cast<int64_t>(1000000.0F / std::max(1.0F, m_fps)));
+        const int64_t maxTrackGapUs = std::max<int64_t>(
+            2000000LL,
+            m_config
+                ? static_cast<int64_t>(m_config->minIntervalBetweenTracks.count()) * 1000000LL
+                : 5000000LL);
+
+        if (gapUs < 0 || gapUs >= maxTrackGapUs)
+        {
+            // Stream reset or prolonged network loss: reset pacing/motion state and flush stale tracks.
+            m_nextInferenceTimestampUs = 0;
+            m_emptyDetectionStreak = 0;
+            m_previousMotionMask.clear();
+            m_fpsChangeTimestampUs = frame.timestampUs;
+            m_mediaStreamStatistics = std::make_unique<nx::sdk::MediaStreamStatistics>();
+
+            try
+            {
+                const auto discontinuityResult =
+                    m_objectDetectionProcessor->resetOnStreamDiscontinuity();
+                const MetadataPacketList discontinuityPackets =
+                    convertObjectDetectionResultToMetadataPacketList(
+                        discontinuityResult,
+                        *m_lastFrameTimestampUs);
+                pushMetadataPackets(discontinuityPackets);
+            }
+            catch (const std::exception& e)
+            {
+                pushIntegrationDiagnosticEvent(
+                    IIntegrationDiagnosticEvent::Level::error,
+                    "Stream discontinuity error.",
+                    e.what());
+                m_terminated = true;
+                return;
+            }
+        }
+        else if (gapUs == 0)
+        {
+            skipFpsStats = true;
+        }
+        else if (gapUs > (expectedFrameIntervalUs * 3) / 2)
+        {
+            // Moderate missed-frame gap: clear stale motion/backoff state and age lost tracks.
+            m_previousMotionMask.clear();
+            m_emptyDetectionStreak = 0;
+            skipFpsStats = true;
+
+            const size_t missedFrames = static_cast<size_t>(
+                std::max<int64_t>(0, (gapUs / expectedFrameIntervalUs) - 1));
+            if (missedFrames > 0)
+                m_objectDetectionProcessor->advanceMissedFrames(missedFrames);
+        }
+    }
+    m_lastFrameTimestampUs = frame.timestampUs;
+
+    if (m_config && !skipFpsStats)
         updateConfigOnFpsChange(frame);
+
+    bool resetMotionHistory = false;
+    const bool detectObjects = needToDetectObjects(
+        nxFrame.get(), &frame.motionRoi, &m_currentMotionMask, &resetMotionHistory);
+    if (detectObjects)
+    {
+        m_previousMotionMask.swap(m_currentMotionMask);
+    }
+    else if (resetMotionHistory)
+    {
+        m_previousMotionMask.clear();
+        m_emptyDetectionStreak = 0;
+    }
 
     ObjectDetectionProcessor::Result objectDetectionResult;
     try
     {
         objectDetectionResult = m_objectDetectionProcessor->run(
-            frame, needToDetectObjects(nxFrame.get()));
+            frame, detectObjects);
     }
     catch (const FrameProcessingError& e)
     {
@@ -432,28 +634,19 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
         return;
     }
 
-    if (m_isExponentialBackoffActive)
+    if (detectObjects)
     {
         if (objectDetectionResult.detections.empty())
-        {
-            if (m_frameIndex % (int) m_exponentialBackoffObjectDetectionPeriod == 0 &&
-                m_exponentialBackoffObjectDetectionPeriod <
-                m_maxExponentialBackoffObjectDetectionPeriod)
-            {
-                m_exponentialBackoffObjectDetectionPeriod *= 1.1;
-                NX_OUTPUT << "Exponential backoff object detection period: " <<
-                    m_exponentialBackoffObjectDetectionPeriod << ".";
-            }
-        }
+            m_emptyDetectionStreak = std::min(m_emptyDetectionStreak + 1, 9);
         else
-        {
-            m_exponentialBackoffObjectDetectionPeriod = (float) m_config->objectDetectionPeriod;
-            m_isExponentialBackoffActive = false;
-        }
-    }
-    else
-    {
-        m_isExponentialBackoffActive = objectDetectionResult.detections.empty();
+            m_emptyDetectionStreak = 0;
+
+        const int backoffMultiplier = 1 + (m_emptyDetectionStreak / 3);
+        const int64_t intervalUs = (1000000LL / std::max(1, m_detectionFrequencyFps)) * backoffMultiplier;
+        if (m_nextInferenceTimestampUs == 0 || frame.timestampUs - m_nextInferenceTimestampUs >= intervalUs)
+            m_nextInferenceTimestampUs = frame.timestampUs + intervalUs;
+        else
+            m_nextInferenceTimestampUs += intervalUs;
     }
 
     try
@@ -542,45 +735,72 @@ RoiAreaList DeviceAgent::parseAreasSettings()
     return result;
 }
 
-int DeviceAgent::calcObjectDetectionPeriod() const
-{
-    const int detectionPeriod = std::max((int) (m_fps / (float) m_detectionFrequencyFps), 1);
-
-    NX_OUTPUT << "Detection period: " << detectionPeriod;
-
-    return detectionPeriod;
-}
-
 void DeviceAgent::parseSettings() noexcept
 {
     if (m_terminated)
         return;
     try
     {
-        const float minDetectionConfidence =
-            std::stof(settingValue("minDetectionConfidence")) / 100.0F;
+        const float minDetectionConfidence = std::clamp(
+            std::stof(settingValue("minDetectionConfidence")) / 100.0F, 0.0F, 1.0F);
 
-        const int threadCount = std::stoi(settingValue("threadCount"));
+        const int threadCount = std::max(0, std::stoi(settingValue("threadCount")));
 
-        m_detectionFrequencyFps = std::stoi(settingValue("detectionFrequencyFps"));
+        m_detectionFrequencyFps = std::max(1, std::stoi(settingValue("detectionFrequencyFps")));
+        m_nextInferenceTimestampUs = 0;
+        m_emptyDetectionStreak = 0;
+        m_previousMotionMask.clear();
+        m_lastFrameTimestampUs.reset();
+
+        const float rawMinMotion = std::clamp(std::stof(settingValue("minMotionPercentage")), 0.0F, 100.0F);
+        const float rawMaxMotion = std::clamp(std::stof(settingValue("maxMotionPercentage")), 0.0F, 100.0F);
+        const float minMotionPercentage = std::min(rawMinMotion, rawMaxMotion);
+        const float maxMotionPercentage = std::max(rawMinMotion, rawMaxMotion);
+        const bool detectOnlyInRois = toBool(settingValue("detectOnlyInRois"));
 
         const seconds minIntervalBetweenTracks =
             seconds(std::stoi(settingValue("minIntervalBetweenTracks")));
 
+        const std::string modelTypeStr = settingValue("modelType");
+        ModelType modelType = Config::Default::kModelType;
+        if (modelTypeStr == "yolov8")
+            modelType = ModelType::yolov8;
+        else if (modelTypeStr == "yolo26n")
+            modelType = ModelType::yolo26n;
+
+        const std::string acceleratorStr = settingValue("accelerator");
+        Accelerator accelerator = Config::Default::kAccelerator;
+        if (acceleratorStr == "edgetpu")
+            accelerator = Accelerator::edgetpu;
+        else
+            accelerator = Accelerator::cpu;
+
+        std::string edgetpuPerformance = settingValue("edgetpuPerformance");
+        if (edgetpuPerformance.empty())
+            edgetpuPerformance = Config::Default::kEdgeTpuPerformance;
+
+        const std::string modelFile = settingValue("modelFile");
+
         const auto lines = parseLinesSettings();
         const auto areas = parseAreasSettings();
 
-        m_config = std::make_shared<const Config>(Config({
+        m_config = std::make_shared<const Config>(Config{
             minDetectionConfidence,
             threadCount,
-            calcObjectDetectionPeriod(),
-            Config::Default::kMinReIdCosineSimilarity,
+            m_detectionFrequencyFps,
+            minMotionPercentage,
+            maxMotionPercentage,
+            detectOnlyInRois,
             minIntervalBetweenTracks,
+            modelType,
+            accelerator,
+            edgetpuPerformance,
+            modelFile,
             m_fps,
             lines,
             areas,
-        }));
-        m_exponentialBackoffObjectDetectionPeriod = (float) m_config->objectDetectionPeriod;
+        });
+        m_configuredRoiBounds = computeConfiguredRoiBounds(*m_config);
 
         if (!m_objectDetectionProcessor)
         {
@@ -591,15 +811,6 @@ void DeviceAgent::parseSettings() noexcept
         {
             m_objectDetectionProcessor->setConfig(m_config);
         }
-    }
-    catch (const CpuIsIncompatibleError& e)
-    {
-        pushIntegrationDiagnosticEvent(
-            IIntegrationDiagnosticEvent::Level::error,
-            "Error loading plugin.",
-            "Error loading plugin: "s + e.what());
-        m_terminated = true;
-        m_config = nullptr;
     }
     catch (const std::exception& e)
     {
@@ -617,4 +828,4 @@ void DeviceAgent::doSetNeededMetadataTypes(
 {
 }
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

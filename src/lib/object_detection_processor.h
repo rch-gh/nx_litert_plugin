@@ -4,21 +4,18 @@
 
 #include <filesystem>
 
-#include <opencv2/core/mat.hpp>
-
 #include <nx/sdk/analytics/helpers/object_metadata.h> //< TODO: Remove the dependency.
 #include <nx/sdk/helpers/log_utils.h>
 
 #include "config.h"
 #include "object_detector.h"
-#include "openvino_log_utils.h"
 #include "roi_processor.h"
 #include "track.h"
 #include "status.h"
 #include "frame.h"
 #include "person_tracker.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 class ObjectDetectionProcessor
 {
@@ -38,6 +35,8 @@ public:
         const std::shared_ptr<const Config>& config = std::make_shared<const Config>());
 
     Result run(const Frame& frame, bool needToDetectObjects);
+    void advanceMissedFrames(size_t missedFrames);
+    Result resetOnStreamDiscontinuity();
     void setConfig(const std::shared_ptr<const Config> config);
     void setFps(float fps);
     bool isTerminated() const { return m_terminated; };
@@ -59,4 +58,4 @@ private:
     int m_previousFrameHeight = 0;
 };
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

@@ -2,12 +2,15 @@
 
 #pragma once
 
-#include <opencv_tbm/tracking_by_matching.hpp>
+#include <map>
+#include <set>
+
+#include <tbm/tracking_by_matching.hpp>
 
 #include "detection.h"
 #include "frame.h"
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 /**
  * Provides conversion from int ids coming from the tracker to Uuid ids that are needed by the
@@ -34,18 +37,18 @@ using DetectionInternalList = std::vector<DetectionInternalPtr>;
 
 DetectionInternalPtr convertTrackedObjectToDetection(
     const Frame& frame,
-    const cv::tbm::TrackedObject& trackedDetection,
+    const tbm::TrackedObject& trackedDetection,
     IdMapper* idMapper);
 
 DetectionInternalList convertTrackedObjectsToDetections(
     const Frame& frame,
-    const cv::tbm::TrackedObjects& trackedDetections,
+    const tbm::TrackedObjects& trackedDetections,
     IdMapper* idMapper);
 
-cv::tbm::TrackedObjects convertDetectionsToTrackedObjects(
+tbm::TrackedObjects convertDetectionsToTrackedObjects(
     const Frame& frame,
     const DetectionList& detections);
 
 DetectionList extractDetectionList(const DetectionInternalList& detectionsInternal);
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

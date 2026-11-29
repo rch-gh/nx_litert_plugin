@@ -11,7 +11,7 @@
 #include <nx/sdk/analytics/i_uncompressed_video_frame.h>
 #include <nx/sdk/uuid.h>
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 class Engine: public nx::sdk::analytics::Engine
 {
@@ -35,4 +35,4 @@ private:
     nx::sdk::analytics::Integration* const m_integration;
 };
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

@@ -3,13 +3,11 @@
 #include "object_tracker_utils.h"
 
 #include <nx/sdk/helpers/uuid_helper.h>
-#include <opencv_tbm/tracking_by_matching.hpp>
+#include <tbm/tracking_by_matching.hpp>
 
-namespace nx::vms_server_plugins::analytics::openvino_object_detection {
+namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
-using namespace cv;
-using namespace cv::tbm;
-
+using namespace tbm;
 using namespace nx::sdk;
 
 Uuid IdMapper::get(int64_t id)
@@ -35,23 +33,24 @@ void IdMapper::removeAllExcept(const std::set<Uuid>& idsToKeep)
     }
 }
 
-/**
- * Convert detection from opencv::tbm format to the plugin format.
- */
 DetectionInternalPtr convertTrackedObjectToDetection(
     const Frame& frame,
     const TrackedObject& trackedDetection,
     IdMapper* idMapper)
 {
-    const auto boundingBox = convertCvRectToBoostRect(
+    const auto boundingBox = convertTbmRectToRect(
         trackedDetection.rect,
         frame.width,
         frame.height);
+    const auto* info = findCocoClassInfo(trackedDetection.class_id);
     auto detection = std::make_shared<Detection>(Detection{
         boundingBox,
         (float) trackedDetection.confidence,
         /*trackId*/ idMapper->get(trackedDetection.object_id),
         (int64_t) trackedDetection.timestamp,
+        trackedDetection.class_id,
+        info ? info->objectTypeId : "nx.base.Person",
+        info ? info->subType : "",
     });
     return std::make_shared<DetectionInternal>(DetectionInternal{
         detection,
@@ -59,16 +58,14 @@ DetectionInternalPtr convertTrackedObjectToDetection(
     });
 }
 
-/**
- * Convert detections from opencv::tbm format to the plugin format, restoring the classLabels.
- */
 DetectionInternalList convertTrackedObjectsToDetections(
     const Frame& frame,
     const TrackedObjects& trackedDetections,
     IdMapper* idMapper)
 {
     DetectionInternalList result;
-    for (const cv::tbm::TrackedObject& trackedDetection: trackedDetections)
+    result.reserve(trackedDetections.size());
+    for (const tbm::TrackedObject& trackedDetection: trackedDetections)
     {
         result.push_back(convertTrackedObjectToDetection(
             frame,
@@ -79,24 +76,23 @@ DetectionInternalList convertTrackedObjectsToDetections(
     return result;
 }
 
-/**
- * Convert detections from the plugin format to the format of opencv::tbm.
- */
 TrackedObjects convertDetectionsToTrackedObjects(
     const Frame& frame,
     const DetectionList& detections)
 {
     TrackedObjects result;
+    result.reserve(detections.size());
 
     for (const std::shared_ptr<Detection>& detection: detections)
     {
-        const cv::Rect cvRect = convertBoostRectToCvRect(
-                detection->boundingBox, frame.width, frame.height);
+        const tbm::Rect tbmRect = convertRectToTbmRect(
+            detection->boundingBox, frame.width, frame.height);
         result.push_back(TrackedObject(
-                /*rect*/ cvRect,
-                /*confidence*/ detection->confidence,
-                /*frame_idx*/ (int) frame.index,
-                /*object_id*/ -1)); //< Placeholder, to be filled in PersonTracker::process().
+            /*rect*/ tbmRect,
+            /*confidence*/ detection->confidence,
+            /*frame_idx*/ (int) frame.index,
+            /*object_id*/ -1, //< Placeholder, to be filled in PersonTracker::process().
+            /*class_id*/ detection->classId));
     }
 
     return result;
@@ -110,4 +106,4 @@ DetectionList extractDetectionList(const DetectionInternalList& detectionsIntern
     return result;
 }
 
-} // namespace nx::vms_server_plugins::analytics::openvino_object_detection
+} // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

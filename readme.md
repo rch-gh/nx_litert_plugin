@@ -1,80 +1,59 @@
-# OpenVINO Object Detection Analytics Plugin
+# LiteRT Object Detection Analytics Plugin
 
-// Copyright 2018-present Network Optix, Inc. Licensed under MPL 2.0: www.mozilla.org/MPL/2.0/
+Derived from the `openvino_object_detection_analytics_plugin` example in [networkoptix/nx_open_integrations](https://github.com/networkoptix/nx_open_integrations). Licensed under MPL 2.0: https://www.mozilla.org/MPL/2.0/.
 
-This is an open-source example plugin for Nx Meta demonstrating people detection and tracking. It
-may or may not fulfil the requirements of the particular video management system in terms of
-reliability and detection quality - use at your own risk. It is based on OpenVINO technology by
-Intel, and runs on Intel processors only.
+This is an open-source analytics plugin for Nx Meta / Network Optix VMS demonstrating people, vehicle, and animal detection and tracking using **LiteRT** (formerly TensorFlow Lite) and **libyuv**. It replaces the original OpenVINO inference engine and OpenCV image processing dependencies with:
 
-For general information about building and installing Plugins for Nx Server, see `readme.md` in the
-Nx Server Plugin SDK (called Metadata SDK before 6.1).
+- **LiteRT (`v2.4.0`)** for neural network inference, supporting:
+  - **Object classes** (within COCO model capabilities):
+    - `nx.base.Person`
+    - `nx.base.Vehicle` with `Type` attribute (`Bicycle`, `Car`, `Motorcycle`, `Airplane`, `Bus`, `Train`, `Truck`, `Boat`)
+    - `nx.base.Animal` with `Type` attribute (`Bird`, `Cat`, `Dog`, `Horse`, `Sheep`, `Cow`, `Elephant`, `Bear`, `Zebra`, `Giraffe`)
+  - **Quantized model architectures** (`uint8`/`int8` only; FP32 disabled, selectable in plugin configuration):
+    - `ssd_mobiledet`: SSD MobileDet COCO (`ssdlite_mobiledet_coco_qat_postprocess*.tflite`)
+    - `yolov8`: YOLOv8-ReLU6 INT8 (`yolov8n_int8.tflite`)
+    - `yolo26n`: YOLO26n INT8 (`yolo26n_int8.tflite`)
+    - Optional custom quantized `.tflite` model file path (`modelFile`)
+  - **Accelerators** (selectable in plugin configuration):
+    - `cpu` (default): LiteRT CPU execution (built-in XNNPACK/RUY enabled by default, no delegate)
+    - `edgetpu` (optional): USB Coral EdgeTPU via `TfLiteExternalDelegate` (`libedgetpu.so.1`), exposed in the UI only when a USB EdgeTPU device is detected at runtime
+  - **Per-camera FPS limiter & motion gating**: Configurable `Max Inference FPS` (`detectionFrequencyFps`, default `5` fps) evenly interleaves frames via timestamp pacing when lower than the stream FPS, and `minMotionPercentage` (default `1%`) / `maxMotionPercentage` (default `80%`) evaluate the percentage of active cells in Nx motion metadata to skip inference on minor noise, no-motion frames, unchanged consecutive motion areas, or scene-wide motion (e.g. rain/snow).
+- **libyuv + YUV420**: Requests `needUncompressedVideoFrames_yuv420` directly from Nx Server, downscales in I420 space (`libyuv::I420Scale` with `kFilterBox`), and converts directly to RGB24 (`libyuv::I420ToRAW`), completely eliminating OpenCV and full-frame BGR conversions.
+- **Pure C++ Tracking-by-Matching (`src/tbm/`)**: Derived from OpenCV's `tbm` tracker, using `libyuv::ScalePlane` (`kFilterLinear`) on the Y (luma) plane for fast descriptors, normalized cross-correlation, and Kuhn-Munkres assignment without OpenCV or a separate ReID network.
+- **Removed `src/app`**: The standalone OpenCV HighGUI/VideoIO test application has been removed.
+
+For general information about building and installing Plugins for Nx Server, see `readme.md` in the Nx Server Plugin SDK (called Metadata SDK before 6.1).
 
 ## License
 
-This software is licensed under Mozilla Public License Version 2.0, and uses third-party libraries
-that are distributed under their own terms; see the `notice.md` file.
+This software is licensed under Mozilla Public License Version 2.0, and uses third-party libraries that are distributed under their own terms; see [notice.md](notice.md).
 
 ## Building
 
-This example can be compiled for Linux or for Windows. Run the commands below from the root of the
-repository (the directory that contains `cpp/`).
+### Prerequisites
 
-### Configure the build environment
+- CMake 4.0+ and a C++20 compiler (GCC 13+ recommended)
+- `libyuv-dev` (for `libyuv.h` and `libyuv`)
+- LiteRT (`2.4.0` by default) and Nx Server Plugin SDK (`6.1.3` by default) are fetched automatically into `build/_deps` via CMake `FetchContent`.
 
-The scripts in [scripts/provision_scripts](../scripts/provision_scripts) install what the build
-needs; see [scripts/readme.md](../scripts/readme.md) for details, and for building in a container.
-
-On Linux (Ubuntu 24.04)
+Install `libyuv-dev` on Ubuntu/Debian:
+```bash
+sudo apt-get update
+sudo apt-get install -y libyuv-dev
 ```
-cpp/vms_server_plugins/scripts/provision_scripts/provision_ubuntu.sh
-source ~/.profile
-python3 cpp/vms_server_plugins/scripts/provision_scripts/download_sdk.py 6.1.3
-```
-
-On Windows, in PowerShell as Administrator
-```
-cd <repository>
-powershell -ExecutionPolicy Bypass -File cpp\vms_server_plugins\scripts\provision_scripts\provision_windows.ps1
-python cpp\vms_server_plugins\scripts\provision_scripts\download_sdk.py 6.1.3
-```
-
-`download_sdk.py` downloads and unpacks the Server Plugin SDK, and prints its directory: that is
-`<unpacked_zip_dir>` below.
-
-This sets up:
-- Linux: GCC 13, CMake 3.28, Python, patchelf, Conan 1.66.0.
-- Windows: Python, Visual Studio 2022 Build Tools with the MSVC 14.38 toolset and CMake, Conan
-  1.66.0.
-
-The build downloads the rest: Boost 1.83.0 and OpenCV 4.10.0 with Conan (on Linux, also the GCC 13
-toolchain from the Nx Conan remote), and Intel OpenVINO (2020.1.023 on Linux, 2020.1.033 on
-Windows) from Nx Artifactory. The plugin is tested with Server Plugin SDK 6.1.3.43301 (it uses the 6.1
-Integration API).
 
 ### Build steps
 
-`<src_dir>` is the directory of this readme: `cpp/vms_server_plugins/openvino_object_detection_analytics_plugin`.
+If `-DnxSdkDir=<unpacked_sdk_dir>` is omitted, `CMakeLists.txt` downloads and unpacks Nx Server Plugin SDK (`NX_SDK_VERSION`, default `6.1.3`) into `build/_deps` during configuration. You can override versions with `-DLITERT_VERSION=<ver>` and `-DNX_SDK_VERSION=<ver>` (plus `-DNX_SDK_BUILD=<build>` for non-default SDK versions).
 
-On Linux
-```
-cmake -B <build_dir> -S <src_dir> -DCMAKE_BUILD_TYPE=Release -DnxSdkDir=<unpacked_zip_dir>
-cmake --build <build_dir> --config Release -- -j
-```
-
-On Windows, from "Developer PowerShell for VS 2022"
-```
-cmake -G "Visual Studio 17 2022" -A x64 -T version=14.38 -B <build_dir> -S <src_dir> -DCMAKE_BUILD_TYPE=Release -DnxSdkDir=<unpacked_zip_dir>
-cmake --build <build_dir> --config Release
+```bash
+cmake -B build -S . -DCMAKE_BUILD_TYPE=Release
+cmake --build build --config Release -j
 ```
 
-Use the MSVC 14.38 toolset (`-T version=14.38`): the Server ships the 14.38 C++ runtime, and
-plugins built with MSVC 14.40 or later can crash in it.
+On success, the built plugin and distribution archive appear at:
+- `build/libnx_litert_plugin.so`
+- `build/nx_litert_plugin.zip`
 
-On success, the built plugin appears here:
-```
-<build_dir>/openvino_object_detection_analytics_plugin.zip
-```
-
-To install the Plugin, unpack the above zip to a dedicated directory that you need to create:
-`<nx_server_installation_dir>/bin/plugins/openvino_object_detection_analytics_plugin/`.
+To install the plugin, unpack `nx_litert_plugin.zip` (or copy `libnx_litert_plugin.so` along with your `.tflite` model files) into:
+`<nx_server_installation_dir>/bin/plugins/nx_litert_plugin/`
