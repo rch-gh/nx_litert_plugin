@@ -24,12 +24,12 @@ namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
 using namespace nx::sdk;
 
-bool isUsbEdgeTpuAvailable() noexcept
+std::string getUsbEdgeTpuDeviceInfo() noexcept
 {
 #if defined(__linux__)
     void* handle = dlopen("libedgetpu.so.1", RTLD_LAZY);
     if (!handle)
-        return false;
+        return {};
 
     // Standard libedgetpu C API: edgetpu_list_devices / edgetpu_free_devices.
     // enum edgetpu_device_type { EDGETPU_APEX_PCI = 0, EDGETPU_APEX_USB = 1 };
@@ -44,7 +44,7 @@ bool isUsbEdgeTpuAvailable() noexcept
     auto listDevices = reinterpret_cast<ListDevicesFn>(dlsym(handle, "edgetpu_list_devices"));
     auto freeDevices = reinterpret_cast<FreeDevicesFn>(dlsym(handle, "edgetpu_free_devices"));
 
-    bool usbFound = false;
+    std::string info;
     if (listDevices && freeDevices)
     {
         size_t numDevices = 0;
@@ -55,8 +55,12 @@ bool isUsbEdgeTpuAvailable() noexcept
             {
                 if (devices[i].type == 1) // EDGETPU_APEX_USB
                 {
-                    usbFound = true;
-                    break;
+                    if (!info.empty())
+                        info += ", ";
+                    info += "usb:";
+                    info += (devices[i].path && devices[i].path[0] != '\0')
+                        ? devices[i].path
+                        : "detected";
                 }
             }
             freeDevices(devices);
@@ -64,10 +68,15 @@ bool isUsbEdgeTpuAvailable() noexcept
     }
 
     dlclose(handle);
-    return usbFound;
+    return info;
 #else
-    return false;
+    return {};
 #endif
+}
+
+bool isUsbEdgeTpuAvailable() noexcept
+{
+    return !getUsbEdgeTpuDeviceInfo().empty();
 }
 
 Network::Network(

@@ -20,6 +20,8 @@
 
 #include "config.h"
 #include "exceptions.h"
+#include "inference_scheduler.h"
+#include "nx_litert_plugin_ini.h"
 
 namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 
@@ -71,6 +73,21 @@ float computeIoU(const Rect& a, const Rect& b)
     return unionArea > 0.0F ? (interArea / unionArea) : 0.0F;
 }
 
+bool isClassEnabledAndConfident(const CocoClassInfo* info, float confidence, const Config& config)
+{
+    if (!info)
+        return false;
+
+    const std::string_view typeId(info->objectTypeId);
+    if (typeId == "nx.base.Person")
+        return config.detectPerson && confidence >= config.minPersonConfidence;
+    if (typeId == "nx.base.Vehicle")
+        return config.detectVehicle && confidence >= config.minVehicleConfidence;
+    if (typeId == "nx.base.Animal")
+        return config.detectAnimal && confidence >= config.minAnimalConfidence;
+    return false;
+}
+
 std::shared_ptr<Detection> makeCocoDetection(
     int classId,
     float xMin,
@@ -79,10 +96,11 @@ std::shared_ptr<Detection> makeCocoDetection(
     float yMax,
     float confidence,
     int64_t timestampUs,
-    const NormalizedCropRoi& activeCrop)
+    const NormalizedCropRoi& activeCrop,
+    const Config& config)
 {
     const CocoClassInfo* info = findCocoClassInfo(classId);
-    if (!info)
+    if (!isClassEnabledAndConfident(info, confidence, config))
         return {};
 
     if (!std::isfinite(confidence) ||
@@ -104,8 +122,16 @@ std::shared_ptr<Detection> makeCocoDetection(
     xMax = activeCrop.xMin + xMax * cropW;
     yMax = activeCrop.yMin + yMax * cropH;
 
-    if (!(xMax > xMin && yMax > yMin))
+    const float boxW = xMax - xMin;
+    const float boxH = yMax - yMin;
+    if (!(boxW > 0.0F && boxH > 0.0F))
         return {};
+
+    if (boxW < config.minObjectWidth || boxH < config.minObjectHeight ||
+        boxW > config.maxObjectWidth || boxH > config.maxObjectHeight)
+    {
+        return {};
+    }
 
     return std::make_shared<Detection>(Detection{
         /*boundingBox*/ Rect({xMin, yMin}, {xMax, yMax}),
@@ -443,12 +469,13 @@ DetectionList ObjectDetector::postprocessSsd(int64_t timestampUs) const
     const int rawCount = static_cast<int>(std::lround(readTensorFloat(countTensor, 0)));
     const int count = std::clamp(rawCount, 0, std::max(0, maxDetections));
 
+    const float minAnyConf = m_config->minEnabledConfidence();
     DetectionList result;
     for (int i = 0; i < count; ++i)
     {
         const int classId = static_cast<int>(std::lround(readTensorFloat(classesTensor, i)));
         const float score = readTensorFloat(scoresTensor, i);
-        if (score <= m_config->minDetectionConfidence || !findCocoClassInfo(classId))
+        if (score < minAnyConf || !findCocoClassInfo(classId))
             continue;
 
         const float yMin = readTensorFloat(boxesTensor, i * 4 + 0);
@@ -456,7 +483,7 @@ DetectionList ObjectDetector::postprocessSsd(int64_t timestampUs) const
         const float yMax = readTensorFloat(boxesTensor, i * 4 + 2);
         const float xMax = readTensorFloat(boxesTensor, i * 4 + 3);
         if (auto det = makeCocoDetection(
-                classId, xMin, yMin, xMax, yMax, score, timestampUs, m_activeCrop))
+                classId, xMin, yMin, xMax, yMax, score, timestampUs, m_activeCrop, *m_config))
         {
             result.push_back(std::move(det));
         }
@@ -512,12 +539,13 @@ DetectionList ObjectDetector::postprocessYolov8(int64_t timestampUs) const
     candidates.reserve(64);
     const int numClasses = numAttrs - 4;
     const TfLiteType outType = outputTensor->type;
-    const int minRawScore = computeMinRawScore(outputTensor, m_config->minDetectionConfidence);
+    const float minAnyConf = m_config->minEnabledConfidence();
+    const int minRawScore = computeMinRawScore(outputTensor, minAnyConf);
 
     for (int i = 0; i < numBoxes; ++i)
     {
         int bestClassId = -1;
-        float bestScore = m_config->minDetectionConfidence;
+        float bestScore = minAnyConf;
 
         if (outType == kTfLiteInt8)
         {
@@ -603,7 +631,8 @@ DetectionList ObjectDetector::postprocessYolov8(int64_t timestampUs) const
                 candidates[i].box.max_corner().y(),
                 candidates[i].score,
                 timestampUs,
-                m_activeCrop))
+                m_activeCrop,
+                *m_config))
         {
             result.push_back(std::move(det));
         }
@@ -648,7 +677,8 @@ DetectionList ObjectDetector::postprocessYolo26n(int64_t timestampUs) const
     const float invH = isNormalized ? 1.0F : (1.0F / static_cast<float>(m_networkInputHeight));
 
     const TfLiteType outType = outputTensor->type;
-    const int minRawScore = computeMinRawScore(outputTensor, m_config->minDetectionConfidence);
+    const float minAnyConf = m_config->minEnabledConfidence();
+    const int minRawScore = computeMinRawScore(outputTensor, minAnyConf);
 
     DetectionList result;
     for (int i = 0; i < numDetections; ++i)
@@ -661,7 +691,7 @@ DetectionList ObjectDetector::postprocessYolo26n(int64_t timestampUs) const
 
         const float score = readTensorFloat(outputTensor, base + 4);
         const int classId = static_cast<int>(std::lround(readTensorFloat(outputTensor, base + 5)));
-        if (score <= m_config->minDetectionConfidence || !findCocoClassInfo(classId))
+        if (score < minAnyConf || !findCocoClassInfo(classId))
             continue;
 
         if (auto det = makeCocoDetection(
@@ -672,7 +702,8 @@ DetectionList ObjectDetector::postprocessYolo26n(int64_t timestampUs) const
                 readTensorFloat(outputTensor, base + 3) * invH,
                 score,
                 timestampUs,
-                m_activeCrop))
+                m_activeCrop,
+                *m_config))
         {
             result.push_back(std::move(det));
         }
@@ -690,8 +721,12 @@ DetectionList ObjectDetector::runImpl(const Frame& frame)
 
     preprocessFrame(frame);
 
-    if (m_interpreter->Invoke() != kTfLiteOk)
-        throw InferenceError("LiteRT Invoke() failed.");
+    {
+        auto inferenceSlot = InferenceScheduler::instance().acquire(
+            m_config->accelerator, m_config->threadCount);
+        if (m_interpreter->Invoke() != kTfLiteOk)
+            throw InferenceError("LiteRT Invoke() failed.");
+    }
 
     DetectionList result;
     switch (m_config->modelType)

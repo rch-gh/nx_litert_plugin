@@ -43,11 +43,50 @@ protected:
         const nx::sdk::analytics::IMetadataTypes* neededMetadataTypes) override;
 
 private:
+    enum class SkipReason
+    {
+        none,
+        fpsCap,
+        backoff,
+        noMotion,
+        identicalMask,
+    };
+
+    struct TelemetryStats
+    {
+        int64_t framesReceived = 0;
+        int64_t inferencesRun = 0;
+        int64_t totalInferenceUs = 0;
+        int64_t maxInferenceUs = 0;
+        int64_t skippedFpsCap = 0;
+        int64_t skippedBackoff = 0;
+        int64_t skippedNoMotion = 0;
+        int64_t skippedIdenticalMask = 0;
+        int64_t lastReportTimestampUs = 0;
+
+        void reset(int64_t timestampUs = 0) noexcept
+        {
+            framesReceived = 0;
+            inferencesRun = 0;
+            totalInferenceUs = 0;
+            maxInferenceUs = 0;
+            skippedFpsCap = 0;
+            skippedBackoff = 0;
+            skippedNoMotion = 0;
+            skippedIdenticalMask = 0;
+            lastReportTimestampUs = timestampUs;
+        }
+    };
+
     bool needToDetectObjects(
         const sdk::analytics::IUncompressedVideoFrame *nxFrame,
         NormalizedCropRoi* outMotionRoi = nullptr,
         std::vector<uint8_t>* outMotionMask = nullptr,
-        bool* outResetMotionHistory = nullptr) const noexcept;
+        bool* outResetMotionHistory = nullptr,
+        SkipReason* outSkipReason = nullptr) const noexcept;
+
+    void reportTelemetryIfDue(int64_t timestampUs) noexcept;
+    void reportCriticalError(const std::string& caption, const std::string& description) noexcept;
 
     void pushMetadataPackets(const MetadataPacketList& metadataPackets);
     void updateConfigOnFpsChange(const Frame &frame);
@@ -75,6 +114,8 @@ private:
     std::optional<NormalizedCropRoi> m_configuredRoiBounds;
     std::optional<int64_t> m_lastFrameTimestampUs;
     int64_t m_fpsChangeTimestampUs = 0;
+    std::string m_edgeTpuDeviceInfo;
+    TelemetryStats m_telemetry;
 };
 
 } // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

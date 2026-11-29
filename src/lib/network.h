@@ -20,6 +20,11 @@ namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
  */
 bool isUsbEdgeTpuAvailable() noexcept;
 
+/**
+ * Returns comma-separated USB Coral Edge TPU device paths (e.g. "usb:/sys/...") or empty if none.
+ */
+std::string getUsbEdgeTpuDeviceInfo() noexcept;
+
 class Network
 {
 public:

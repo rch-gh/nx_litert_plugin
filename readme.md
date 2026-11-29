@@ -17,10 +17,36 @@ This is an open-source analytics plugin for Nx Meta / Network Optix VMS demonstr
   - **Accelerators** (selectable in plugin configuration):
     - `cpu` (default): LiteRT CPU execution (built-in XNNPACK/RUY enabled by default, no delegate)
     - `edgetpu` (optional): USB Coral EdgeTPU via `TfLiteExternalDelegate` (`libedgetpu.so.1`), exposed in the UI only when a USB EdgeTPU device is detected at runtime
-  - **Per-camera FPS limiter & motion gating**: Configurable `Max Inference FPS` (`detectionFrequencyFps`, default `5` fps) evenly interleaves frames via timestamp pacing when lower than the stream FPS, and `minMotionPercentage` (default `1%`) / `maxMotionPercentage` (default `80%`) evaluate the percentage of active cells in Nx motion metadata to skip inference on minor noise, no-motion frames, unchanged consecutive motion areas, or scene-wide motion (e.g. rain/snow).
+  - **Per-camera FPS limiter, motion gating & stream resilience**:
+    - Configurable `Max Inference FPS` (`detectionFrequencyFps`, default `5` fps) evenly interleaves frames via timestamp pacing when lower than the stream FPS.
+    - `minMotionPercentage` (default `1%`) / `maxMotionPercentage` (default `80%`) evaluate active cells in Nx motion metadata to skip inference on minor noise, no-motion frames, unchanged consecutive motion areas, or scene-wide motion (e.g. rain/snow), with optional `detectOnlyInRois` gating.
+    - Handles dropped frames and stream discontinuities (backwards timestamp jumps or prolonged outages) by advancing lost-track age or flushing stale tracks and resetting pacing/motion state.
+  - **Shared global inference scheduler**: Coordinates bounded CPU worker slots across all cameras (`max(1, cores / threadCount)`) and serializes USB Coral EdgeTPU `Invoke()` calls in fair FIFO order.
+  - **Tracking, smoothing, stationary classification & Best Shots**:
+    - Configurable EMA bounding-box smoothing (`boxSmoothingPct`, default `40%`).
+    - Stationary vs. moving classification (`Movement`: `"Moving"` / `"Stationary"` attribute, optional `ignoreStationaryObjects` suppression, and `Stopped / Abandoned Object` events after `stationaryDurationSec`).
+    - Y-plane sharpness, size, margin, and confidence-weighted Best-Shot selection.
+  - **Runtime telemetry & error logging**: Logs active accelerator (`CPU/XNNPACK` or `EdgeTPU` with USB device path and performance level), avg/max inference latency, effective inference FPS, and frame-skip ratios every `telemetryIntervalSec` (default `60s`), and logs critical errors via `NX_PRINT` in addition to Nx diagnostic events.
 - **libyuv + YUV420**: Requests `needUncompressedVideoFrames_yuv420` directly from Nx Server, downscales in I420 space (`libyuv::I420Scale` with `kFilterBox`), and converts directly to RGB24 (`libyuv::I420ToRAW`), completely eliminating OpenCV and full-frame BGR conversions.
 - **Pure C++ Tracking-by-Matching (`src/tbm/`)**: Derived from OpenCV's `tbm` tracker, using `libyuv::ScalePlane` (`kFilterLinear`) on the Y (luma) plane for fast descriptors, normalized cross-correlation, and Kuhn-Munkres assignment without OpenCV or a separate ReID network.
 - **Removed `src/app`**: The standalone OpenCV HighGUI/VideoIO test application has been removed.
+
+## Camera Configuration & UI
+
+Per-camera settings in Nx Meta (**Camera Settings → Plugins → LiteRT Object Detection**) are organized into five sections using native Nx SDK UI controls:
+
+- **General**:
+  - **Model & Accelerator**: `modelType` (`ssd_mobiledet`, `yolov8`, `yolo26n`), `accelerator` (`cpu`, or `edgetpu` when a USB Coral EdgeTPU is detected), `edgetpuPerformance` (`Max`/`High`/`Medium`/`Low`), and optional custom `modelFile`.
+  - **Performance & Telemetry**: `threadCount` (CPU cores), `detectionFrequencyFps` (Max Inference FPS), and `telemetryIntervalSec`.
+- **Detection & Filters**:
+  - **Motion Gating**: `minMotionPercentage`, `maxMotionPercentage`, and `detectOnlyInRois`.
+  - **Class Toggles & Confidence**: Independent enable checkboxes and confidence thresholds for `Person`, `Vehicle`, and `Animal` (with `minDetectionConfidence` fallback).
+  - **Object Size Bounds**: Native `ObjectSizeConstraints` (`objectSizeConstraints`) widget for drawing minimum and maximum object bounding-box sizes directly on the video preview.
+- **Tracking**:
+  - **Track Lifecycle & Smoothing**: `minIntervalBetweenTracks` and `boxSmoothingPct` (EMA box smoothing).
+  - **Stationary Objects**: `ignoreStationaryObjects` and `stationaryDurationSec`.
+- **Line Crossing**: Dynamic `Repeater` of `LineFigure` items (`line1Polyline`–`line10Polyline`) with interactive direction selection (`allowedDirections: "any"`), labels, and camera overlay toggles.
+- **Area Monitoring**: Dynamic `Repeater` of `PolygonFigure` items (`area1Polygon`–`area10Polygon`) with per-area event toggles (`Entrance`, `Exit`, `Appearance`, `Disappearance`, `Loitering`, `Crossing`), sensitivity, and loitering duration.
 
 For general information about building and installing Plugins for Nx Server, see `readme.md` in the Nx Server Plugin SDK (called Metadata SDK before 6.1).
 

@@ -32,7 +32,11 @@ public:
     void addDetection(
         int64_t timestampUs,
         const DetectionPtr& detection,
-        bool isTrackStarted = true);
+        bool isTrackStarted = true,
+        float boxSmoothingFactor = 0.0F,
+        int64_t stationaryDurationUs = 10000000LL);
+    bool consumeStoppedEvent();
+    bool isStationary() const { return m_isStationary; }
 
 public:
     DetectionList detections;
@@ -42,6 +46,12 @@ private:
     Status m_status = Status::inactive;
     const int m_maxDetectionCount;
     BestShotPtr m_bestShot;
+    Point m_anchorCentroid{0.0F, 0.0F};
+    int64_t m_anchorTimestampUs = 0;
+    bool m_hasAnchor = false;
+    bool m_isStationary = false;
+    bool m_stoppedEventPending = false;
+    bool m_stoppedEventEmitted = false;
 };
 
 using TrackPtr = std::shared_ptr<Track>;

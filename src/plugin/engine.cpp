@@ -57,115 +57,102 @@ std::string Engine::manifestString() const noexcept
     constexpr int kSecondsPerDay = 86400;
     const int coreCount = (int) std::thread::hardware_concurrency();
     using nx::kit::Json;
-    std::vector<Json> lineItems;
-    for (int i = 1; i <= RoiLine::kMaxCount; ++i)
-    {
-        using namespace settings::roi_line;
-
-        lineItems.push_back(Json::object {
-            { "type", "LineFigure"},
-            { "name", polyline::name(i) },
-            { "caption", "Line #" + std::to_string(i) },
-            { "maxPoints", RoiLine::kMaxPoints },
-        });
-    }
     Json linesGroupBox = Json::object {
-        { "type", "GroupBox" },
-        { "caption", "Lines" },
-        { "items", Json(lineItems) }
-    };
-
-    std::vector<Json> areaMonitoringItems;
-    for (int i = 1; i <= RoiArea::kMaxCount; ++i)
-    {
-        using namespace settings::roi_area;
-
-        std::vector<Json> areaItems{};
-
-        const std::string namePrefix = settingPrefix(i);
-
-        areaItems.push_back(Json::object {
-            { "type", "PolygonFigure" },
-            { "name", polygon::name(i) },
-            { "caption", "Area #" + std::to_string(i) },
-            { "maxPoints", RoiArea::kMaxPoints },
-        });
-
-        areaItems.push_back(Json::object {
-            { "type", "CheckBoxGroup" },
-            { "name", namePrefix + "DetectionsEnabled" },
-            { "caption", "Detections" },
-            { "description", "Choose which events you want to capture with the plugin.<br>"
-              "Define event response rules in Event Rules window." },
-            { "defaultValue", Json::array {
-                entrance_detection_enabled::name(i),
-                exit_detection_enabled::name(i),
-                appearance_detection_enabled::name(i),
-                disappearance_detection_enabled::name(i),
-                loitering_detection_enabled::name(i),
-                crossing_enabled::name(i),
-            }},
-            { "range", Json::array {
-                entrance_detection_enabled::name(i),
-                exit_detection_enabled::name(i),
-                appearance_detection_enabled::name(i),
-                disappearance_detection_enabled::name(i),
-                loitering_detection_enabled::name(i),
-                crossing_enabled::name(i),
-            }},
-            { "itemCaptions", Json::object {
-                { entrance_detection_enabled::name(i), "Entrance" },
-                { exit_detection_enabled::name(i), "Exit" },
-                { appearance_detection_enabled::name(i), "Appearance" },
-                { disappearance_detection_enabled::name(i), "Disappearance" },
-                { loitering_detection_enabled::name(i), "Loitering" },
-                { crossing_enabled::name(i), "Crossing" },
-            }},
-        });
-
-        areaItems.push_back(Json::object {
-            { "type", "SpinBox" },
-            { "name", detection_sensitivity::name(i) },
-            { "caption", "Detection Sensitivity (%)" },
-            { "description", "Sensitivity of object intersection with area." },
-            { "defaultValue", (int) (detection_sensitivity::kDefault * 100) },
-            { "minValue", 1 },
-            { "maxValue", 100 },
-        });
-        areaItems.push_back(Json::object {
-            { "type", "SpinBox" },
-            { "name", loitering_detection_duration::name(i) },
-            { "caption", "Loitering Duration (s)" },
-            { "description", "Total time the object was in the area for triggering the event." },
-            { "defaultValue", (int) loitering_detection_duration::kDefault.count() },
-            { "minValue", 1 },
-            { "maxValue", kSecondsPerDay },
-        });
-
-        areaMonitoringItems.push_back(Json::object {
+        { "type", "Repeater" },
+        { "count", RoiLine::kMaxCount },
+        { "startIndex", 1 },
+        { "template", Json::object {
             { "type", "GroupBox" },
-            { "caption", "Area" },
-            { "items", Json(areaItems) }
-        });
-    }
-    using D = Config::Default;
-
-    const auto performance = Json::object {
-        { "type", "GroupBox" },
-        { "caption", "Performance" },
-        { "items", Json::array {
-            Json::object {
-                { "type", "SpinBox" },
-                { "caption", "CPU Cores" },
-                { "description", "Max number of logical CPU cores used for "
-                  "object detection and tracking."},
-                { "name", "threadCount" },
-                { "defaultValue", coreCount },
-                { "minValue", 1 },
-                { "maxValue", coreCount },
-            },
+            { "caption", "Line #" },
+            { "filledCheckItems", Json::array { "line#Polyline" } },
+            { "items", Json::array {
+                Json::object {
+                    { "type", "LineFigure" },
+                    { "name", "line#Polyline" },
+                    { "caption", "Line #" },
+                    { "description", "Draw a line or polyline; select crossing direction on the overlay." },
+                    { "useLabelField", true },
+                    { "useDisplayOnCamera", true },
+                    { "minPoints", 2 },
+                    { "maxPoints", RoiLine::kMaxPoints },
+                    { "allowedDirections", "any" },
+                },
+            } },
         } },
     };
+
+    using namespace settings::roi_area;
+    const Json areaMonitoringRepeater = Json::object {
+        { "type", "Repeater" },
+        { "count", RoiArea::kMaxCount },
+        { "startIndex", 1 },
+        { "template", Json::object {
+            { "type", "GroupBox" },
+            { "caption", "Area #" },
+            { "filledCheckItems", Json::array { "area#Polygon" } },
+            { "items", Json::array {
+                Json::object {
+                    { "type", "PolygonFigure" },
+                    { "name", "area#Polygon" },
+                    { "caption", "Area #" },
+                    { "useLabelField", true },
+                    { "useDisplayOnCamera", true },
+                    { "minPoints", 3 },
+                    { "maxPoints", RoiArea::kMaxPoints },
+                },
+                Json::object {
+                    { "type", "CheckBoxGroup" },
+                    { "name", "area#DetectionsEnabled" },
+                    { "caption", "Detections" },
+                    { "description", "Choose which events you want to capture with the plugin.<br>"
+                      "Define event response rules in Event Rules window." },
+                    { "defaultValue", Json::array {
+                        "area#EntranceDetectionEnabled",
+                        "area#ExitDetectionEnabled",
+                        "area#AppearanceDetectionEnabled",
+                        "area#DisappearanceDetectionEnabled",
+                        "area#LoiteringDetectionEnabled",
+                        "area#CrossingEnabled",
+                    }},
+                    { "range", Json::array {
+                        "area#EntranceDetectionEnabled",
+                        "area#ExitDetectionEnabled",
+                        "area#AppearanceDetectionEnabled",
+                        "area#DisappearanceDetectionEnabled",
+                        "area#LoiteringDetectionEnabled",
+                        "area#CrossingEnabled",
+                    }},
+                    { "itemCaptions", Json::object {
+                        { "area#EntranceDetectionEnabled", "Entrance" },
+                        { "area#ExitDetectionEnabled", "Exit" },
+                        { "area#AppearanceDetectionEnabled", "Appearance" },
+                        { "area#DisappearanceDetectionEnabled", "Disappearance" },
+                        { "area#LoiteringDetectionEnabled", "Loitering" },
+                        { "area#CrossingEnabled", "Crossing" },
+                    }},
+                },
+                Json::object {
+                    { "type", "SpinBox" },
+                    { "name", "area#DetectionSensitivity" },
+                    { "caption", "Detection Sensitivity (%)" },
+                    { "description", "Sensitivity of object intersection with area." },
+                    { "defaultValue", (int) (detection_sensitivity::kDefault * 100) },
+                    { "minValue", 1 },
+                    { "maxValue", 100 },
+                },
+                Json::object {
+                    { "type", "SpinBox" },
+                    { "name", "area#LoiteringDetectionDuration" },
+                    { "caption", "Loitering Duration (s)" },
+                    { "description", "Total time the object was in the area for triggering the event." },
+                    { "defaultValue", (int) loitering_detection_duration::kDefault.count() },
+                    { "minValue", 1 },
+                    { "maxValue", kSecondsPerDay },
+                },
+            } },
+        } },
+    };
+    using D = Config::Default;
 
     const bool edgeTpuAvailable = isUsbEdgeTpuAvailable();
     Json::array acceleratorRange = { "cpu" };
@@ -178,9 +165,9 @@ std::string Engine::manifestString() const noexcept
         acceleratorCaptions["edgetpu"] = "USB Coral EdgeTPU";
     }
 
-    const auto objectDetection = Json::object {
+    const auto modelAndAccelerator = Json::object {
         { "type", "GroupBox" },
-        { "caption", "Object Detection" },
+        { "caption", "Model & Accelerator" },
         { "items", Json::array {
             Json::object {
                 { "type", "ComboBox" },
@@ -227,17 +214,22 @@ std::string Engine::manifestString() const noexcept
                 { "description", "Optional .tflite filename (relative to plugin dir) or absolute path." },
                 { "defaultValue", "" },
             },
+        } },
+    };
+
+    const auto performanceAndTelemetry = Json::object {
+        { "type", "GroupBox" },
+        { "caption", "Performance & Telemetry" },
+        { "items", Json::array {
             Json::object {
                 { "type", "SpinBox" },
-                { "caption", "Detection Confidence (%)" },
-                { "description",
-                  "With this or greater percentage of confidence, an object "
-                  "(person, vehicle, or animal) is detected."},
-                { "name", "minDetectionConfidence" },
-                { "defaultValue",
-                  (int) round((double) D::kMinDetectionConfidence * 100) },
+                { "caption", "CPU Cores" },
+                { "description", "Max number of logical CPU cores used for "
+                  "object detection and tracking."},
+                { "name", "threadCount" },
+                { "defaultValue", coreCount },
                 { "minValue", 1 },
-                { "maxValue", 100 },
+                { "maxValue", coreCount },
             },
             Json::object {
                 { "type", "SpinBox" },
@@ -250,6 +242,23 @@ std::string Engine::manifestString() const noexcept
                 { "minValue", 1 },
                 { "maxValue", 100 },
             },
+            Json::object {
+                { "type", "SpinBox" },
+                { "caption", "Telemetry Log Interval (s)" },
+                { "description", "Interval in seconds to log inference latency, effective FPS, "
+                  "active accelerator, and frame-skip ratios (0 disables)." },
+                { "name", "telemetryIntervalSec" },
+                { "defaultValue", D::kTelemetryIntervalSec },
+                { "minValue", 0 },
+                { "maxValue", kSecondsPerDay },
+            },
+        } },
+    };
+
+    const auto motionGating = Json::object {
+        { "type", "GroupBox" },
+        { "caption", "Motion Gating" },
+        { "items", Json::array {
             Json::object {
                 { "type", "SpinBox" },
                 { "caption", "Min Motion Threshold (%)" },
@@ -284,20 +293,129 @@ std::string Engine::manifestString() const noexcept
         } },
     };
 
-    const auto objectTracking = Json::object {
+    const auto classFilters = Json::object {
         { "type", "GroupBox" },
-        { "caption", "Object Tracking" },
+        { "caption", "Class Toggles & Confidence" },
+        { "items", Json::array {
+            Json::object {
+                { "type", "SpinBox" },
+                { "caption", "Default Detection Confidence (%)" },
+                { "description",
+                  "Fallback confidence threshold used when per-class values are unset."},
+                { "name", "minDetectionConfidence" },
+                { "defaultValue",
+                  (int) round((double) D::kMinDetectionConfidence * 100) },
+                { "minValue", 1 },
+                { "maxValue", 100 },
+            },
+            Json::object {
+                { "type", "CheckBox" },
+                { "caption", "Detect People" },
+                { "name", "detectPerson" },
+                { "defaultValue", D::kDetectPerson },
+            },
+            Json::object {
+                { "type", "SpinBox" },
+                { "caption", "Person Confidence (%)" },
+                { "name", "minPersonConfidence" },
+                { "defaultValue", (int) round((double) D::kMinDetectionConfidence * 100) },
+                { "minValue", 1 },
+                { "maxValue", 100 },
+            },
+            Json::object {
+                { "type", "CheckBox" },
+                { "caption", "Detect Vehicles" },
+                { "name", "detectVehicle" },
+                { "defaultValue", D::kDetectVehicle },
+            },
+            Json::object {
+                { "type", "SpinBox" },
+                { "caption", "Vehicle Confidence (%)" },
+                { "name", "minVehicleConfidence" },
+                { "defaultValue", (int) round((double) D::kMinDetectionConfidence * 100) },
+                { "minValue", 1 },
+                { "maxValue", 100 },
+            },
+            Json::object {
+                { "type", "CheckBox" },
+                { "caption", "Detect Animals" },
+                { "name", "detectAnimal" },
+                { "defaultValue", D::kDetectAnimal },
+            },
+            Json::object {
+                { "type", "SpinBox" },
+                { "caption", "Animal Confidence (%)" },
+                { "name", "minAnimalConfidence" },
+                { "defaultValue", (int) round((double) D::kMinDetectionConfidence * 100) },
+                { "minValue", 1 },
+                { "maxValue", 100 },
+            },
+        } },
+    };
+
+    const auto sizeBounds = Json::object {
+        { "type", "GroupBox" },
+        { "caption", "Object Size Bounds" },
+        { "items", Json::array {
+            Json::object {
+                { "type", "ObjectSizeConstraints" },
+                { "name", "objectSizeConstraints" },
+                { "caption", "Object Size Constraints" },
+                { "description", "Draw minimum and maximum object bounding-box sizes directly on the video frame." },
+                { "defaultValue", Json::object {
+                    { "minimum", Json::array { D::kMinObjectWidth, D::kMinObjectHeight } },
+                    { "maximum", Json::array { D::kMaxObjectWidth, D::kMaxObjectHeight } },
+                } },
+            },
+        } },
+    };
+
+    const auto trackLifecycle = Json::object {
+        { "type", "GroupBox" },
+        { "caption", "Track Lifecycle & Smoothing" },
         { "items", Json::array {
             Json::object {
                 { "type", "SpinBox" },
                 { "caption", "Track Reset Timeout (s)" },
                 { "description",
                   "Tracks are considered different if detections of the same "
-                  "person are separated by more than this value." },
+                  "object are separated by more than this value." },
                 { "name", "minIntervalBetweenTracks" },
                 { "defaultValue", (int) D::kMinIntervalBetweenTracks.count() },
                 { "minValue", 1 },
                 { "maxValue", kSecondsPerDay },
+            },
+            Json::object {
+                { "type", "SpinBox" },
+                { "caption", "Box Smoothing (%)" },
+                { "description", "Exponential moving average smoothing on tracked bounding boxes (0 disables)." },
+                { "name", "boxSmoothingPct" },
+                { "defaultValue", (int) round((double) D::kBoxSmoothingFactor * 100) },
+                { "minValue", 0 },
+                { "maxValue", 90 },
+            },
+        } },
+    };
+
+    const auto stationaryObjects = Json::object {
+        { "type", "GroupBox" },
+        { "caption", "Stationary Objects" },
+        { "items", Json::array {
+            Json::object {
+                { "type", "CheckBox" },
+                { "caption", "Ignore Stationary Objects" },
+                { "description", "Suppress object metadata overlays for objects classified as stationary." },
+                { "name", "ignoreStationaryObjects" },
+                { "defaultValue", D::kIgnoreStationaryObjects },
+            },
+            Json::object {
+                { "type", "SpinBox" },
+                { "caption", "Stationary Duration (s)" },
+                { "description", "Seconds an object must remain still before being classified as stationary." },
+                { "name", "stationaryDurationSec" },
+                { "defaultValue", (int) D::kStationaryDuration.count() },
+                { "minValue", 1 },
+                { "maxValue", 3600 },
             },
         } },
     };
@@ -313,9 +431,25 @@ std::string Engine::manifestString() const noexcept
                     { "type", "Section" },
                     { "caption", "General" },
                     { "items", Json::array {
-                        performance,
-                        objectDetection,
-                        objectTracking,
+                        modelAndAccelerator,
+                        performanceAndTelemetry,
+                    } },
+                },
+                Json::object {
+                    { "type", "Section" },
+                    { "caption", "Detection & Filters" },
+                    { "items", Json::array {
+                        motionGating,
+                        classFilters,
+                        sizeBounds,
+                    } },
+                },
+                Json::object {
+                    { "type", "Section" },
+                    { "caption", "Tracking" },
+                    { "items", Json::array {
+                        trackLifecycle,
+                        stationaryObjects,
                     } },
                 },
                 Json::object {
@@ -326,7 +460,7 @@ std::string Engine::manifestString() const noexcept
                 Json::object {
                     { "type", "Section" },
                     { "caption", "Area Monitoring" },
-                    { "items", Json(areaMonitoringItems) },
+                    { "items", Json::array { areaMonitoringRepeater } },
                 },
             } },
         } },

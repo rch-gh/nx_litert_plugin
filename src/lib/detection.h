@@ -63,6 +63,8 @@ struct Detection
     int classId = 0;
     std::string objectTypeId = "nx.base.Person";
     std::string subType;
+    bool isStationary = false;
+    float bestShotScore = 0.0F;
 };
 
 using DetectionConstPtr = std::shared_ptr<const Detection>;

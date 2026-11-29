@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -38,6 +39,17 @@ struct Config
         static constexpr ModelType kModelType = ModelType::ssdMobiledet;
         static constexpr Accelerator kAccelerator = Accelerator::cpu;
         static constexpr const char* kEdgeTpuPerformance = "Max";
+        static constexpr bool kDetectPerson = true;
+        static constexpr bool kDetectVehicle = true;
+        static constexpr bool kDetectAnimal = true;
+        static constexpr float kMinObjectWidth = 0.01F;
+        static constexpr float kMinObjectHeight = 0.01F;
+        static constexpr float kMaxObjectWidth = 1.0F;
+        static constexpr float kMaxObjectHeight = 1.0F;
+        static constexpr bool kIgnoreStationaryObjects = false;
+        static constexpr std::chrono::seconds kStationaryDuration = 10s;
+        static constexpr float kBoxSmoothingFactor = 0.40F;
+        static constexpr int kTelemetryIntervalSec = 60;
     };
 
     float minDetectionConfidence = Default::kMinDetectionConfidence;
@@ -54,10 +66,36 @@ struct Config
     float fps = 0;
     RoiLineList lines;
     RoiAreaList areas;
+    bool detectPerson = Default::kDetectPerson;
+    bool detectVehicle = Default::kDetectVehicle;
+    bool detectAnimal = Default::kDetectAnimal;
+    float minPersonConfidence = Default::kMinDetectionConfidence;
+    float minVehicleConfidence = Default::kMinDetectionConfidence;
+    float minAnimalConfidence = Default::kMinDetectionConfidence;
+    float minObjectWidth = Default::kMinObjectWidth;
+    float minObjectHeight = Default::kMinObjectHeight;
+    float maxObjectWidth = Default::kMaxObjectWidth;
+    float maxObjectHeight = Default::kMaxObjectHeight;
+    bool ignoreStationaryObjects = Default::kIgnoreStationaryObjects;
+    std::chrono::seconds stationaryDuration = Default::kStationaryDuration;
+    float boxSmoothingFactor = Default::kBoxSmoothingFactor;
+    int telemetryIntervalSec = Default::kTelemetryIntervalSec;
 
     inline int minFrameCountIntervalBetweenTracks() const
     {
         return (int) (fps * minIntervalBetweenTracks.count());
+    }
+
+    inline float minEnabledConfidence() const
+    {
+        float minConf = 1.0F;
+        if (detectPerson)
+            minConf = std::min(minConf, minPersonConfidence);
+        if (detectVehicle)
+            minConf = std::min(minConf, minVehicleConfidence);
+        if (detectAnimal)
+            minConf = std::min(minConf, minAnimalConfidence);
+        return minConf;
     }
 };
 

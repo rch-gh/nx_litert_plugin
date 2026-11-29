@@ -2,9 +2,61 @@
 
 #include "person_tracker.h"
 
+#include <cmath>
+
 #include "exceptions.h"
 
 namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
+
+namespace {
+
+float computeBestShotScore(const Frame& frame, const Detection& det)
+{
+    const float x1 = std::clamp(det.boundingBox.min_corner().x(), 0.0F, 1.0F);
+    const float y1 = std::clamp(det.boundingBox.min_corner().y(), 0.0F, 1.0F);
+    const float x2 = std::clamp(det.boundingBox.max_corner().x(), 0.0F, 1.0F);
+    const float y2 = std::clamp(det.boundingBox.max_corner().y(), 0.0F, 1.0F);
+    const float boxW = x2 - x1;
+    const float boxH = y2 - y1;
+    if (boxW <= 0.0F || boxH <= 0.0F)
+        return det.confidence;
+
+    float sharpnessScore = 0.0F;
+    if (frame.yData && frame.width > 1 && frame.height > 1 && frame.yStride >= frame.width)
+    {
+        const int px1 = std::clamp(static_cast<int>(x1 * frame.width), 0, frame.width - 2);
+        const int py1 = std::clamp(static_cast<int>(y1 * frame.height), 0, frame.height - 2);
+        const int px2 = std::clamp(static_cast<int>(x2 * frame.width), px1 + 1, frame.width - 1);
+        const int py2 = std::clamp(static_cast<int>(y2 * frame.height), py1 + 1, frame.height - 1);
+        const int stepX = std::max(1, (px2 - px1) / 8);
+        const int stepY = std::max(1, (py2 - py1) / 8);
+
+        int gradSum = 0;
+        int sampleCount = 0;
+        for (int y = py1; y < py2; y += stepY)
+        {
+            const uint8_t* row = frame.yData + static_cast<size_t>(y) * frame.yStride;
+            const uint8_t* nextRow = row + frame.yStride;
+            for (int x = px1; x < px2; x += stepX)
+            {
+                gradSum += std::abs(static_cast<int>(row[x + 1]) - static_cast<int>(row[x])) +
+                           std::abs(static_cast<int>(nextRow[x]) - static_cast<int>(row[x]));
+                ++sampleCount;
+            }
+        }
+        if (sampleCount > 0)
+        {
+            const float avgGrad = static_cast<float>(gradSum) / static_cast<float>(sampleCount);
+            sharpnessScore = std::min(1.0F, avgGrad / 32.0F);
+        }
+    }
+
+    const float sizeScore = std::min(1.0F, std::sqrt(boxW * boxH) * 2.0F);
+    const float marginScore = (x1 > 0.02F && y1 > 0.02F && x2 < 0.98F && y2 < 0.98F) ? 1.0F : 0.7F;
+    return det.confidence * (0.50F + 0.25F * sharpnessScore + 0.15F * sizeScore + 0.10F * marginScore);
+}
+
+} // namespace
 
 using namespace std::string_literals;
 using namespace tbm;
@@ -24,6 +76,7 @@ PersonTracker::PersonTracker(
 
 void PersonTracker::setConfig(const std::shared_ptr<const Config> config, bool /*updateFpsOnly*/)
 {
+    m_config = config;
     m_tracker = createPersonTrackerByMatching(config->minFrameCountIntervalBetweenTracks());
 }
 
@@ -91,6 +144,15 @@ PersonTracker::Result PersonTracker::runImpl(const Frame& frame, const Detection
     cleanup();
 
     DetectionList resultingDetections = extractDetectionList(detectionsInternal);
+    if (m_config && m_config->ignoreStationaryObjects)
+    {
+        resultingDetections.erase(
+            std::remove_if(
+                resultingDetections.begin(),
+                resultingDetections.end(),
+                [](const DetectionPtr& det) { return det && det->isStationary; }),
+            resultingDetections.end());
+    }
 
     return {
         std::move(bestShots),
@@ -239,7 +301,18 @@ void PersonTracker::processDetection(
     const int64_t tbmTrackId = detection->cvTrackId;
     TrackPtr track = getOrCreateTrack(m_idMapper->get(tbmTrackId));
 
-    track->addDetection(frame.timestampUs, detection->detection);
+    detection->detection->bestShotScore = computeBestShotScore(frame, *detection->detection);
+
+    const float smoothingFactor = m_config ? m_config->boxSmoothingFactor : 0.0F;
+    const int64_t stationaryDurationUs = m_config
+        ? static_cast<int64_t>(m_config->stationaryDuration.count()) * 1000000LL
+        : 10000000LL;
+    track->addDetection(
+        frame.timestampUs,
+        detection->detection,
+        /*isTrackStarted*/ true,
+        smoothingFactor,
+        stationaryDurationUs);
 
     const Status trackStatus = track->status();
 
@@ -298,6 +371,13 @@ EventList PersonTracker::generateEvents()
         else
         {
             allTracksAreFinished = false;
+        }
+
+        if (track->consumeStoppedEvent() && !track->detections.empty())
+        {
+            result.push_back(std::make_shared<StoppedObject>(
+                track->detections.back()->timestampUs,
+                track->id()));
         }
     }
 

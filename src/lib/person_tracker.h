@@ -69,6 +69,7 @@ private:
 private:
     nx::sdk::LogUtils logUtils;
     std::filesystem::path m_modelDir;
+    std::shared_ptr<const Config> m_config;
     std::shared_ptr<tbm::ITrackerByMatching> m_tracker;
     std::unique_ptr<IdMapper> m_idMapper = std::make_unique<IdMapper>();
     TrackMap m_tracks;

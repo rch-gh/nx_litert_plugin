@@ -2,6 +2,9 @@
 
 #include "track.h"
 
+#include <algorithm>
+#include <cmath>
+
 #include "detection.h"
 
 namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
@@ -30,7 +33,9 @@ Status Track::status() const
 void Track::addDetection(
     int64_t timestampUs,
     const DetectionPtr& detection,
-    bool isTrackStarted)
+    bool isTrackStarted,
+    float boxSmoothingFactor,
+    int64_t stationaryDurationUs)
 {
     if (!detections.empty() && detections.size() == (size_t) m_maxDetectionCount)
         detections.erase(detections.begin());
@@ -41,9 +46,62 @@ void Track::addDetection(
             m_status = Status::started;
         else if (m_status == Status::started)
             m_status = Status::active;
+
+        if (!detections.empty() && boxSmoothingFactor > 0.0F)
+        {
+            const float keep = std::clamp(boxSmoothingFactor, 0.0F, 0.90F);
+            const float update = 1.0F - keep;
+            const Rect& prev = detections.back()->boundingBox;
+            const Rect& cur = detection->boundingBox;
+            const float x1 = std::clamp(update * cur.min_corner().x() + keep * prev.min_corner().x(), 0.0F, 1.0F);
+            const float y1 = std::clamp(update * cur.min_corner().y() + keep * prev.min_corner().y(), 0.0F, 1.0F);
+            const float x2 = std::clamp(update * cur.max_corner().x() + keep * prev.max_corner().x(), 0.0F, 1.0F);
+            const float y2 = std::clamp(update * cur.max_corner().y() + keep * prev.max_corner().y(), 0.0F, 1.0F);
+            if (x2 > x1 && y2 > y1)
+                detection->boundingBox = Rect({x1, y1}, {x2, y2});
+        }
+
+        const Point centroid = returnCentroid(detection->boundingBox);
+        if (!m_hasAnchor)
+        {
+            m_anchorCentroid = centroid;
+            m_anchorTimestampUs = timestampUs;
+            m_hasAnchor = true;
+        }
+        else
+        {
+            constexpr float kStationaryMoveThresholdSq = 0.015F * 0.015F;
+            const float dx = centroid.x() - m_anchorCentroid.x();
+            const float dy = centroid.y() - m_anchorCentroid.y();
+            if ((dx * dx + dy * dy) > kStationaryMoveThresholdSq)
+            {
+                m_anchorCentroid = centroid;
+                m_anchorTimestampUs = timestampUs;
+                m_isStationary = false;
+                m_stoppedEventEmitted = false;
+            }
+            else if (timestampUs - m_anchorTimestampUs >= stationaryDurationUs)
+            {
+                m_isStationary = true;
+                if (!m_stoppedEventEmitted)
+                {
+                    m_stoppedEventPending = true;
+                    m_stoppedEventEmitted = true;
+                }
+            }
+        }
+        detection->isStationary = m_isStationary;
     }
 
     detections.push_back(detection);
+}
+
+bool Track::consumeStoppedEvent()
+{
+    if (!m_stoppedEventPending)
+        return false;
+    m_stoppedEventPending = false;
+    return true;
 }
 
 void Track::activate()
@@ -60,8 +118,14 @@ void Track::finish()
 
     DetectionPtr& bestShotDetection = detections[0];
     for (DetectionPtr& detection: detections)
-        if (detection->confidence > bestShotDetection->confidence)
+    {
+        if (detection->bestShotScore > bestShotDetection->bestShotScore ||
+            (detection->bestShotScore == bestShotDetection->bestShotScore &&
+             detection->confidence > bestShotDetection->confidence))
+        {
             bestShotDetection = detection;
+        }
+    }
     m_bestShot = std::make_shared<BestShot>(BestShot({
         bestShotDetection->boundingBox,
         bestShotDetection->confidence,

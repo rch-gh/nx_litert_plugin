@@ -89,6 +89,17 @@ struct PersonLost: public PersonEvent
     inline static const std::string kType = kTypePrefix + "personLost";
 };
 
+struct StoppedObject: public PersonEvent
+{
+    using PersonEvent::PersonEvent;
+
+    virtual std::string caption() const override { return kName; }
+    virtual std::string type() const override { return kType; }
+
+    inline static const std::string kName = "Stopped / Abandoned Object";
+    inline static const std::string kType = kTypePrefix + "stoppedObject";
+};
+
 struct RoiEvent: public PersonEvent { using PersonEvent::PersonEvent; };
 
 struct LineCrossed: public RoiEvent

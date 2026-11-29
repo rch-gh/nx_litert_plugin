@@ -58,6 +58,10 @@ Ptr<ObjectMetadataPacket> convertDetectionsToObjectMetadataPacket(
             objectMetadata->addAttribute(makePtr<Attribute>(
                 IAttribute::Type::string, "Type", detection->subType));
         }
+        objectMetadata->addAttribute(makePtr<Attribute>(
+            IAttribute::Type::string,
+            "Movement",
+            detection->isStationary ? "Stationary" : "Moving"));
 
         objectMetadataPacket->addItem(objectMetadata);
     }
@@ -114,7 +118,6 @@ MetadataPacketList convertObjectDetectionResultToMetadataPacketList(
     int64_t timestampUs)
 {
     MetadataPacketList result;
-    result.reserve(bestShots.size());
 
     const Ptr<IMetadataPacket> objectMetadataPacket = convertDetectionsToObjectMetadataPacket(
         objectDetectionResult.detections,
@@ -204,19 +207,32 @@ R"json(
                 "id": ")json" + Loitering::kType + R"json(",
                 "name": ")json" + Loitering::kName + R"json(",
                 "flags": "stateDependent"
+            },
+            {
+                "id": ")json" + StoppedObject::kType + R"json(",
+                "name": ")json" + StoppedObject::kName + R"json("
             }
         ]
     },
    "supportedTypes": [
         {
             "objectTypeId": ")json" + kPersonObjectType + R"json(",
-            "attributes": []
+            "attributes": [
+                {
+                    "name": "Movement",
+                    "type": "String"
+                }
+            ]
         },
         {
             "objectTypeId": ")json" + kVehicleObjectType + R"json(",
             "attributes": [
                 {
                     "name": "Type",
+                    "type": "String"
+                },
+                {
+                    "name": "Movement",
                     "type": "String"
                 }
             ]
@@ -226,6 +242,10 @@ R"json(
             "attributes": [
                 {
                     "name": "Type",
+                    "type": "String"
+                },
+                {
+                    "name": "Movement",
                     "type": "String"
                 }
             ]
@@ -259,6 +279,9 @@ R"json(
         },
         {
             "eventTypeId": ")json" + Loitering::kType + R"json("
+        },
+        {
+            "eventTypeId": ")json" + StoppedObject::kType + R"json("
         }
     ]
 })json";
@@ -284,8 +307,7 @@ bool DeviceAgent::pushUncompressedVideoFrame(Ptr<const IUncompressedVideoFrame> 
     {
         if (!m_terminatedPrevious)
         {
-            pushIntegrationDiagnosticEvent(
-                IIntegrationDiagnosticEvent::Level::error,
+            reportCriticalError(
                 "Plugin is in broken state.",
                 "Disable the plugin.");
             m_terminatedPrevious = true;
@@ -456,16 +478,26 @@ bool DeviceAgent::needToDetectObjects(
     const IUncompressedVideoFrame *nxFrame,
     NormalizedCropRoi* outMotionRoi,
     std::vector<uint8_t>* outMotionMask,
-    bool* outResetMotionHistory) const noexcept
+    bool* outResetMotionHistory,
+    SkipReason* outSkipReason) const noexcept
 {
+    auto setSkip = [&](SkipReason reason) {
+        if (outSkipReason)
+            *outSkipReason = reason;
+    };
+
     const int64_t timestampUs = nxFrame->timestampUs();
     if (m_nextInferenceTimestampUs > 0 && timestampUs < m_nextInferenceTimestampUs)
+    {
+        setSkip(m_emptyDetectionStreak >= 3 ? SkipReason::backoff : SkipReason::fpsCap);
         return false;
+    }
 
     const Ptr<IList<IMetadataPacket>> metadataPacketList = nxFrame->metadataList();
     if (!metadataPacketList)
     {
         if (outResetMotionHistory) *outResetMotionHistory = true;
+        setSkip(SkipReason::noMotion);
         return false;
     }
 
@@ -473,6 +505,7 @@ bool DeviceAgent::needToDetectObjects(
     if (metadataPacketCount == 0)
     {
         if (outResetMotionHistory) *outResetMotionHistory = true;
+        setSkip(SkipReason::noMotion);
         return false;
     }
 
@@ -485,6 +518,7 @@ bool DeviceAgent::needToDetectObjects(
             if (motionPacket->isEmpty())
             {
                 if (outResetMotionHistory) *outResetMotionHistory = true;
+                setSkip(SkipReason::noMotion);
                 return false;
             }
             const float motionPct = calcMotionStats(
@@ -494,17 +528,79 @@ bool DeviceAgent::needToDetectObjects(
                 motionPct > m_config->maxMotionPercentage)
             {
                 if (outResetMotionHistory) *outResetMotionHistory = true;
+                setSkip(SkipReason::noMotion);
                 return false;
             }
             if (outMotionMask && !m_previousMotionMask.empty() && *outMotionMask == m_previousMotionMask)
+            {
+                setSkip(SkipReason::identicalMask);
                 return false;
+            }
 
+            setSkip(SkipReason::none);
             return true;
         }
     }
 
     if (outResetMotionHistory) *outResetMotionHistory = true;
+    setSkip(SkipReason::noMotion);
     return false;
+}
+
+void DeviceAgent::reportCriticalError(
+    const std::string& caption,
+    const std::string& description) noexcept
+{
+    NX_PRINT << "ERROR: " << caption << " " << description;
+    pushIntegrationDiagnosticEvent(
+        IIntegrationDiagnosticEvent::Level::error,
+        caption,
+        description);
+}
+
+void DeviceAgent::reportTelemetryIfDue(int64_t timestampUs) noexcept
+{
+    if (!m_config || m_config->telemetryIntervalSec <= 0)
+        return;
+
+    if (m_telemetry.lastReportTimestampUs == 0)
+    {
+        m_telemetry.lastReportTimestampUs = timestampUs;
+        return;
+    }
+
+    const int64_t elapsedUs = timestampUs - m_telemetry.lastReportTimestampUs;
+    const int64_t intervalUs = static_cast<int64_t>(m_config->telemetryIntervalSec) * 1000000LL;
+    if (elapsedUs < intervalUs)
+        return;
+
+    const double elapsedSec = static_cast<double>(elapsedUs) / 1e6;
+    const double effFps = elapsedSec > 0.0 ? (static_cast<double>(m_telemetry.inferencesRun) / elapsedSec) : 0.0;
+    const double avgMs = m_telemetry.inferencesRun > 0
+        ? (static_cast<double>(m_telemetry.totalInferenceUs) / static_cast<double>(m_telemetry.inferencesRun) / 1000.0)
+        : 0.0;
+    const double maxMs = static_cast<double>(m_telemetry.maxInferenceUs) / 1000.0;
+    const double totalFrames = static_cast<double>(std::max<int64_t>(1, m_telemetry.framesReceived));
+    std::string accel = "CPU/XNNPACK";
+    if (m_config->accelerator == Accelerator::edgetpu)
+    {
+        accel = "EdgeTPU";
+        if (!m_edgeTpuDeviceInfo.empty())
+            accel += " (" + m_edgeTpuDeviceInfo + ", perf=" + m_config->edgetpuPerformance + ")";
+        else
+            accel += " (perf=" + m_config->edgetpuPerformance + ")";
+    }
+
+    NX_OUTPUT << "Telemetry [" << accel << "]: "
+              << "frames=" << m_telemetry.framesReceived
+              << ", inferences=" << m_telemetry.inferencesRun
+              << " (" << effFps << " fps, avg=" << avgMs << " ms, max=" << maxMs << " ms)"
+              << ", skip={fpsCap=" << (100.0 * m_telemetry.skippedFpsCap / totalFrames) << "%"
+              << ", backoff=" << (100.0 * m_telemetry.skippedBackoff / totalFrames) << "%"
+              << ", noMotion=" << (100.0 * m_telemetry.skippedNoMotion / totalFrames) << "%"
+              << ", sameMask=" << (100.0 * m_telemetry.skippedIdenticalMask / totalFrames) << "%}";
+
+    m_telemetry.reset(timestampUs);
 }
 
 void DeviceAgent::updateConfigOnFpsChange(const Frame& frame)
@@ -561,6 +657,7 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
             m_emptyDetectionStreak = 0;
             m_previousMotionMask.clear();
             m_fpsChangeTimestampUs = frame.timestampUs;
+            m_telemetry.reset(frame.timestampUs);
             m_mediaStreamStatistics = std::make_unique<nx::sdk::MediaStreamStatistics>();
 
             try
@@ -575,10 +672,7 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
             }
             catch (const std::exception& e)
             {
-                pushIntegrationDiagnosticEvent(
-                    IIntegrationDiagnosticEvent::Level::error,
-                    "Stream discontinuity error.",
-                    e.what());
+                reportCriticalError("Stream discontinuity error.", e.what());
                 m_terminated = true;
                 return;
             }
@@ -605,20 +699,35 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
     if (m_config && !skipFpsStats)
         updateConfigOnFpsChange(frame);
 
+    ++m_telemetry.framesReceived;
+
     bool resetMotionHistory = false;
+    SkipReason skipReason = SkipReason::none;
     const bool detectObjects = needToDetectObjects(
-        nxFrame.get(), &frame.motionRoi, &m_currentMotionMask, &resetMotionHistory);
+        nxFrame.get(), &frame.motionRoi, &m_currentMotionMask, &resetMotionHistory, &skipReason);
     if (detectObjects)
     {
         m_previousMotionMask.swap(m_currentMotionMask);
     }
-    else if (resetMotionHistory)
+    else
     {
-        m_previousMotionMask.clear();
-        m_emptyDetectionStreak = 0;
+        switch (skipReason)
+        {
+            case SkipReason::fpsCap: ++m_telemetry.skippedFpsCap; break;
+            case SkipReason::backoff: ++m_telemetry.skippedBackoff; break;
+            case SkipReason::noMotion: ++m_telemetry.skippedNoMotion; break;
+            case SkipReason::identicalMask: ++m_telemetry.skippedIdenticalMask; break;
+            case SkipReason::none: break;
+        }
+        if (resetMotionHistory)
+        {
+            m_previousMotionMask.clear();
+            m_emptyDetectionStreak = 0;
+        }
     }
 
     ObjectDetectionProcessor::Result objectDetectionResult;
+    const auto inferStart = high_resolution_clock::now();
     try
     {
         objectDetectionResult = m_objectDetectionProcessor->run(
@@ -626,16 +735,19 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
     }
     catch (const FrameProcessingError& e)
     {
-        pushIntegrationDiagnosticEvent(
-            IIntegrationDiagnosticEvent::Level::error,
-            "Frame processing error.",
-            e.what());
+        reportCriticalError("Frame processing error.", e.what());
         m_terminated = true;
         return;
     }
 
     if (detectObjects)
     {
+        const int64_t inferUs = duration_cast<microseconds>(
+            high_resolution_clock::now() - inferStart).count();
+        ++m_telemetry.inferencesRun;
+        m_telemetry.totalInferenceUs += inferUs;
+        m_telemetry.maxInferenceUs = std::max(m_telemetry.maxInferenceUs, inferUs);
+
         if (objectDetectionResult.detections.empty())
             m_emptyDetectionStreak = std::min(m_emptyDetectionStreak + 1, 9);
         else
@@ -649,6 +761,8 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
             m_nextInferenceTimestampUs += intervalUs;
     }
 
+    reportTelemetryIfDue(frame.timestampUs);
+
     try
     {
         const MetadataPacketList metadataPacketList =
@@ -660,10 +774,7 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
     }
     catch (const std::exception& e)
     {
-        pushIntegrationDiagnosticEvent(
-            IIntegrationDiagnosticEvent::Level::error,
-            "Metadata sending error.",
-            e.what());
+        reportCriticalError("Metadata sending error.", e.what());
         m_terminated = true;
     }
 }
@@ -674,7 +785,7 @@ RoiLineList DeviceAgent::parseLinesSettings()
 
     RoiLineList result;
 
-    for (int i = 1; i < RoiLine::kMaxCount; ++i)
+    for (int i = 1; i <= RoiLine::kMaxCount; ++i)
     {
         const std::string jsonString = settingValue(polyline::name(i));
         const auto roiLine = convertJsonStringToRoiLinePtr(jsonString);
@@ -741,8 +852,66 @@ void DeviceAgent::parseSettings() noexcept
         return;
     try
     {
+        const auto parseIntOrDefault = [&](const char* key, int defVal) {
+            const std::string val = settingValue(key);
+            return val.empty() ? defVal : std::stoi(val);
+        };
+        const auto parseFloatOrDefault = [&](const char* key, float defVal) {
+            const std::string val = settingValue(key);
+            return val.empty() ? defVal : std::stof(val);
+        };
+        const auto parseBoolOrDefault = [&](const char* key, bool defVal) {
+            const std::string val = settingValue(key);
+            return val.empty() ? defVal : toBool(val);
+        };
+
         const float minDetectionConfidence = std::clamp(
-            std::stof(settingValue("minDetectionConfidence")) / 100.0F, 0.0F, 1.0F);
+            parseFloatOrDefault("minDetectionConfidence", Config::Default::kMinDetectionConfidence * 100.0F) / 100.0F,
+            0.0F, 1.0F);
+        const bool detectPerson = parseBoolOrDefault("detectPerson", Config::Default::kDetectPerson);
+        const bool detectVehicle = parseBoolOrDefault("detectVehicle", Config::Default::kDetectVehicle);
+        const bool detectAnimal = parseBoolOrDefault("detectAnimal", Config::Default::kDetectAnimal);
+        const float minPersonConfidence = std::clamp(
+            parseFloatOrDefault("minPersonConfidence", minDetectionConfidence * 100.0F) / 100.0F,
+            0.0F, 1.0F);
+        const float minVehicleConfidence = std::clamp(
+            parseFloatOrDefault("minVehicleConfidence", minDetectionConfidence * 100.0F) / 100.0F,
+            0.0F, 1.0F);
+        const float minAnimalConfidence = std::clamp(
+            parseFloatOrDefault("minAnimalConfidence", minDetectionConfidence * 100.0F) / 100.0F,
+            0.0F, 1.0F);
+        float minObjectWidth = Config::Default::kMinObjectWidth;
+        float minObjectHeight = Config::Default::kMinObjectHeight;
+        float maxObjectWidth = Config::Default::kMaxObjectWidth;
+        float maxObjectHeight = Config::Default::kMaxObjectHeight;
+        const std::string sizeConstraintsJsonStr = settingValue("objectSizeConstraints");
+        if (!sizeConstraintsJsonStr.empty())
+        {
+            std::string parseErr;
+            const auto constraintsJson = nx::kit::Json::parse(sizeConstraintsJsonStr, parseErr);
+            if (parseErr.empty() && constraintsJson.is_object())
+            {
+                const auto& minArr = constraintsJson["minimum"].array_items();
+                const auto& maxArr = constraintsJson["maximum"].array_items();
+                if (minArr.size() >= 2 && maxArr.size() >= 2)
+                {
+                    minObjectWidth = std::clamp(static_cast<float>(minArr[0].number_value()), 0.0F, 1.0F);
+                    minObjectHeight = std::clamp(static_cast<float>(minArr[1].number_value()), 0.0F, 1.0F);
+                    maxObjectWidth = std::clamp(static_cast<float>(maxArr[0].number_value()), minObjectWidth, 1.0F);
+                    maxObjectHeight = std::clamp(static_cast<float>(maxArr[1].number_value()), minObjectHeight, 1.0F);
+                }
+            }
+        }
+        const bool ignoreStationaryObjects = parseBoolOrDefault(
+            "ignoreStationaryObjects", Config::Default::kIgnoreStationaryObjects);
+        const seconds stationaryDuration = seconds(std::clamp(
+            parseIntOrDefault("stationaryDurationSec", (int) Config::Default::kStationaryDuration.count()),
+            1, 3600));
+        const float boxSmoothingFactor = std::clamp(
+            parseFloatOrDefault("boxSmoothingPct", Config::Default::kBoxSmoothingFactor * 100.0F) / 100.0F,
+            0.0F, 0.90F);
+        const int telemetryIntervalSec = std::clamp(
+            parseIntOrDefault("telemetryIntervalSec", Config::Default::kTelemetryIntervalSec), 0, 86400);
 
         const int threadCount = std::max(0, std::stoi(settingValue("threadCount")));
 
@@ -751,6 +920,7 @@ void DeviceAgent::parseSettings() noexcept
         m_emptyDetectionStreak = 0;
         m_previousMotionMask.clear();
         m_lastFrameTimestampUs.reset();
+        m_telemetry.reset();
 
         const float rawMinMotion = std::clamp(std::stof(settingValue("minMotionPercentage")), 0.0F, 100.0F);
         const float rawMaxMotion = std::clamp(std::stof(settingValue("maxMotionPercentage")), 0.0F, 100.0F);
@@ -779,6 +949,10 @@ void DeviceAgent::parseSettings() noexcept
         if (edgetpuPerformance.empty())
             edgetpuPerformance = Config::Default::kEdgeTpuPerformance;
 
+        m_edgeTpuDeviceInfo = (accelerator == Accelerator::edgetpu)
+            ? getUsbEdgeTpuDeviceInfo()
+            : std::string{};
+
         const std::string modelFile = settingValue("modelFile");
 
         const auto lines = parseLinesSettings();
@@ -799,6 +973,20 @@ void DeviceAgent::parseSettings() noexcept
             m_fps,
             lines,
             areas,
+            detectPerson,
+            detectVehicle,
+            detectAnimal,
+            minPersonConfidence,
+            minVehicleConfidence,
+            minAnimalConfidence,
+            minObjectWidth,
+            minObjectHeight,
+            maxObjectWidth,
+            maxObjectHeight,
+            ignoreStationaryObjects,
+            stationaryDuration,
+            boxSmoothingFactor,
+            telemetryIntervalSec,
         });
         m_configuredRoiBounds = computeConfiguredRoiBounds(*m_config);
 
@@ -814,8 +1002,7 @@ void DeviceAgent::parseSettings() noexcept
     }
     catch (const std::exception& e)
     {
-        pushIntegrationDiagnosticEvent(
-            IIntegrationDiagnosticEvent::Level::error,
+        reportCriticalError(
             "Error loading plugin.",
             "Error loading plugin: "s + e.what());
         m_terminated = true;
