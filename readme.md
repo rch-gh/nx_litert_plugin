@@ -10,6 +10,7 @@ This is an open-source analytics plugin for Nx Meta / Network Optix VMS demonstr
     - `nx.base.Vehicle` with `Type` attribute (`Bicycle`, `Car`, `Motorcycle`, `Airplane`, `Bus`, `Train`, `Truck`, `Boat`)
     - `nx.base.Animal` with `Type` attribute (`Bird`, `Cat`, `Dog`, `Horse`, `Sheep`, `Cow`, `Elephant`, `Bear`, `Zebra`, `Giraffe`)
   - **Quantized model architectures** (`uint8`/`int8` only; FP32 disabled, selectable in plugin configuration):
+    - `none` (default): Disables inference and frame processing for that device
     - `ssd_mobiledet`: SSD MobileDet COCO (`ssdlite_mobiledet_coco_qat_postprocess*.tflite`)
     - `yolov8`: YOLOv8-ReLU6 INT8 (`yolov8n_int8.tflite`)
     - `yolo26n`: YOLO26n INT8 (`yolo26n_int8.tflite`)
@@ -36,7 +37,7 @@ This is an open-source analytics plugin for Nx Meta / Network Optix VMS demonstr
 Per-camera settings in Nx Meta (**Camera Settings → Plugins → LiteRT Object Detection**) are organized into five sections using native Nx SDK UI controls:
 
 - **General**:
-  - **Model & Accelerator**: `modelType` (`ssd_mobiledet`, `yolov8`, `yolo26n`), `accelerator` (`cpu`, or `edgetpu` when a USB Coral EdgeTPU is detected), `edgetpuPerformance` (`Max`/`High`/`Medium`/`Low`), and optional custom `modelFile`.
+  - **Model & Accelerator**: `modelType` (`none` [default], `ssd_mobiledet`, `yolov8`, `yolo26n`), `accelerator` (`cpu`, or `edgetpu` when a USB Coral EdgeTPU is detected), `edgetpuPerformance` (`Max`/`High`/`Medium`/`Low`), and optional custom `modelFile`.
   - **Performance & Telemetry**: `threadCount` (CPU cores), `detectionFrequencyFps` (Max Inference FPS), and `telemetryIntervalSec`.
 - **Detection & Filters**:
   - **Motion Gating**: `minMotionPercentage`, `maxMotionPercentage`, and `detectOnlyInRois`.

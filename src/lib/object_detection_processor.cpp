@@ -38,7 +38,7 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
     const Frame& frame,
     bool needToDetectObjects)
 {
-    if (m_terminated)
+    if (m_terminated || !m_config || m_config->modelType == ModelType::none)
         return {};
 
     Result result;
@@ -46,11 +46,12 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
     reinitializeObjectTrackerOnFrameSizeChanges(frame);
 
     DetectionList detections;
+    bool backpressureSkipped = false;
     if (needToDetectObjects)
     {
         try
         {
-            detections = m_objectDetector->run(frame);
+            detections = m_objectDetector->run(frame, &backpressureSkipped);
         }
         catch (const ObjectDetectionError& e)
         {
@@ -60,7 +61,7 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
     }
 
     if (detections.empty() && !m_personTracker->hasActiveTracks())
-        return {};
+        return {{}, {}, {}, {}, backpressureSkipped};
 
     PersonTracker::Result trackerResult;
     try
@@ -92,6 +93,7 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
         trackerResult.detections,
         trackerResult.events,
         roiEvents,
+        backpressureSkipped,
     };
 }
 

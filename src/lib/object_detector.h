@@ -28,18 +28,18 @@ public:
     virtual std::string modelName() const override;
     virtual std::string purpose() const override { return "object detection"; }
 
-    DetectionList run(const Frame& frame);
+    DetectionList run(const Frame& frame, bool* outBackpressureSkipped = nullptr);
 
 protected:
     virtual std::filesystem::path resolveModelPath() const override;
     virtual void onModelLoaded() override;
 
 private:
-    DetectionList runImpl(const Frame& frame);
-    void preprocessFrame(const Frame& frame);
-    DetectionList postprocessSsd(int64_t timestampUs) const;
-    DetectionList postprocessYolov8(int64_t timestampUs) const;
-    DetectionList postprocessYolo26n(int64_t timestampUs) const;
+    DetectionList runImpl(const Frame& frame, bool* outBackpressureSkipped);
+    void preprocessFrame(const Frame& frame, tflite::Interpreter* interpreter);
+    DetectionList postprocessSsd(int64_t timestampUs, const tflite::Interpreter* interpreter) const;
+    DetectionList postprocessYolov8(int64_t timestampUs, const tflite::Interpreter* interpreter) const;
+    DetectionList postprocessYolo26n(int64_t timestampUs, const tflite::Interpreter* interpreter) const;
 
 private:
     int m_networkInputHeight = 0;

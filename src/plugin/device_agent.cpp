@@ -157,6 +157,10 @@ DeviceAgent::DeviceAgent(Engine* engine, const nx::sdk::IDeviceInfo* deviceInfo)
     ConsumingDeviceAgent(deviceInfo, NX_DEBUG_ENABLE_OUTPUT),
     m_engine(engine)
 {
+    const char* deviceId = deviceInfo ? deviceInfo->id() : nullptr;
+    m_cameraPhaseHash = (deviceId && deviceId[0] != '\0')
+        ? std::hash<std::string>{}(deviceId)
+        : reinterpret_cast<uintptr_t>(this);
 }
 
 std::string DeviceAgent::manifestString() const noexcept
@@ -598,7 +602,8 @@ void DeviceAgent::reportTelemetryIfDue(int64_t timestampUs) noexcept
               << ", skip={fpsCap=" << (100.0 * m_telemetry.skippedFpsCap / totalFrames) << "%"
               << ", backoff=" << (100.0 * m_telemetry.skippedBackoff / totalFrames) << "%"
               << ", noMotion=" << (100.0 * m_telemetry.skippedNoMotion / totalFrames) << "%"
-              << ", sameMask=" << (100.0 * m_telemetry.skippedIdenticalMask / totalFrames) << "%}";
+              << ", sameMask=" << (100.0 * m_telemetry.skippedIdenticalMask / totalFrames) << "%"
+              << ", backpressure=" << (100.0 * m_telemetry.skippedBackpressure / totalFrames) << "%}";
 
     m_telemetry.reset(timestampUs);
 }
@@ -626,7 +631,8 @@ void DeviceAgent::updateConfigOnFpsChange(const Frame& frame)
 void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexcept
 {
     if (!nxFrame || nxFrame->width() <= 0 || nxFrame->height() <= 0 ||
-        nxFrame->planeCount() < 3 || !m_objectDetectionProcessor)
+        nxFrame->planeCount() < 3 || !m_objectDetectionProcessor ||
+        !m_config || m_config->modelType == ModelType::none)
     {
         return;
     }
@@ -637,6 +643,13 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
 
     if (m_frameIndex == 0)
         m_fpsChangeTimestampUs = frame.timestampUs;
+
+    if (!m_lastFrameTimestampUs && m_nextInferenceTimestampUs == 0)
+    {
+        const int64_t baseIntervalUs = 1000000LL / std::max(1, m_detectionFrequencyFps);
+        m_nextInferenceTimestampUs = frame.timestampUs +
+            static_cast<int64_t>(m_cameraPhaseHash % static_cast<uint64_t>(baseIntervalUs));
+    }
 
     bool skipFpsStats = false;
     if (m_lastFrameTimestampUs)
@@ -742,23 +755,32 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
 
     if (detectObjects)
     {
-        const int64_t inferUs = duration_cast<microseconds>(
-            high_resolution_clock::now() - inferStart).count();
-        ++m_telemetry.inferencesRun;
-        m_telemetry.totalInferenceUs += inferUs;
-        m_telemetry.maxInferenceUs = std::max(m_telemetry.maxInferenceUs, inferUs);
-
-        if (objectDetectionResult.detections.empty())
-            m_emptyDetectionStreak = std::min(m_emptyDetectionStreak + 1, 9);
+        if (objectDetectionResult.backpressureSkipped)
+        {
+            ++m_telemetry.skippedBackpressure;
+            // Clear previous motion mask so the next frame retries inference.
+            m_previousMotionMask.clear();
+        }
         else
-            m_emptyDetectionStreak = 0;
+        {
+            const int64_t inferUs = duration_cast<microseconds>(
+                high_resolution_clock::now() - inferStart).count();
+            ++m_telemetry.inferencesRun;
+            m_telemetry.totalInferenceUs += inferUs;
+            m_telemetry.maxInferenceUs = std::max(m_telemetry.maxInferenceUs, inferUs);
 
-        const int backoffMultiplier = 1 + (m_emptyDetectionStreak / 3);
-        const int64_t intervalUs = (1000000LL / std::max(1, m_detectionFrequencyFps)) * backoffMultiplier;
-        if (m_nextInferenceTimestampUs == 0 || frame.timestampUs - m_nextInferenceTimestampUs >= intervalUs)
-            m_nextInferenceTimestampUs = frame.timestampUs + intervalUs;
-        else
-            m_nextInferenceTimestampUs += intervalUs;
+            if (objectDetectionResult.detections.empty())
+                m_emptyDetectionStreak = std::min(m_emptyDetectionStreak + 1, 9);
+            else
+                m_emptyDetectionStreak = 0;
+
+            const int backoffMultiplier = 1 + (m_emptyDetectionStreak / 3);
+            const int64_t intervalUs = (1000000LL / std::max(1, m_detectionFrequencyFps)) * backoffMultiplier;
+            if (m_nextInferenceTimestampUs == 0 || frame.timestampUs - m_nextInferenceTimestampUs >= intervalUs)
+                m_nextInferenceTimestampUs = frame.timestampUs + intervalUs;
+            else
+                m_nextInferenceTimestampUs += intervalUs;
+        }
     }
 
     reportTelemetryIfDue(frame.timestampUs);
@@ -933,7 +955,9 @@ void DeviceAgent::parseSettings() noexcept
 
         const std::string modelTypeStr = settingValue("modelType");
         ModelType modelType = Config::Default::kModelType;
-        if (modelTypeStr == "yolov8")
+        if (modelTypeStr == "ssd_mobiledet")
+            modelType = ModelType::ssdMobiledet;
+        else if (modelTypeStr == "yolov8")
             modelType = ModelType::yolov8;
         else if (modelTypeStr == "yolo26n")
             modelType = ModelType::yolo26n;
@@ -949,7 +973,7 @@ void DeviceAgent::parseSettings() noexcept
         if (edgetpuPerformance.empty())
             edgetpuPerformance = Config::Default::kEdgeTpuPerformance;
 
-        m_edgeTpuDeviceInfo = (accelerator == Accelerator::edgetpu)
+        m_edgeTpuDeviceInfo = (modelType != ModelType::none && accelerator == Accelerator::edgetpu)
             ? getUsbEdgeTpuDeviceInfo()
             : std::string{};
 

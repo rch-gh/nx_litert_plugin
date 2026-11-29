@@ -62,6 +62,7 @@ private:
         int64_t skippedBackoff = 0;
         int64_t skippedNoMotion = 0;
         int64_t skippedIdenticalMask = 0;
+        int64_t skippedBackpressure = 0;
         int64_t lastReportTimestampUs = 0;
 
         void reset(int64_t timestampUs = 0) noexcept
@@ -74,6 +75,7 @@ private:
             skippedBackoff = 0;
             skippedNoMotion = 0;
             skippedIdenticalMask = 0;
+            skippedBackpressure = 0;
             lastReportTimestampUs = timestampUs;
         }
     };
@@ -114,6 +116,7 @@ private:
     std::optional<NormalizedCropRoi> m_configuredRoiBounds;
     std::optional<int64_t> m_lastFrameTimestampUs;
     int64_t m_fpsChangeTimestampUs = 0;
+    uint64_t m_cameraPhaseHash = 0;
     std::string m_edgeTpuDeviceInfo;
     TelemetryStats m_telemetry;
 };

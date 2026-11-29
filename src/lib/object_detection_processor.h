@@ -26,6 +26,7 @@ public:
         DetectionList detections;
         EventList events;
         RoiProcessor::Result roiEvents;
+        bool backpressureSkipped = false;
     };
 
 public:

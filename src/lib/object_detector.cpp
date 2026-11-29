@@ -163,6 +163,8 @@ std::string ObjectDetector::modelName() const
 
     switch (modelType)
     {
+        case ModelType::none:
+            return "";
         case ModelType::ssdMobiledet:
             return accel == Accelerator::edgetpu
                 ? "ssdlite_mobiledet_coco_qat_postprocess_edgetpu"
@@ -189,10 +191,14 @@ std::filesystem::path ObjectDetector::resolveModelPath() const
 
 void ObjectDetector::onModelLoaded()
 {
-    if (m_interpreter->inputs().empty())
+    if (!m_pipeline)
+        throw ModelLoadingError("LiteRT pipeline is not initialized.");
+
+    auto interp = m_pipeline->checkout();
+    if (interp->inputs().empty())
         throw ModelLoadingError("LiteRT model has no input tensors.");
 
-    const TfLiteTensor* inputTensor = m_interpreter->input_tensor(0);
+    const TfLiteTensor* inputTensor = interp->input_tensor(0);
     if (!inputTensor || !inputTensor->dims || inputTensor->dims->size != 4)
         throw ModelLoadingError("Expected 4D input tensor.");
 
@@ -239,11 +245,13 @@ void ObjectDetector::onModelLoaded()
         << ", quantized type=" << (m_inputType == kTfLiteUInt8 ? "uint8" : "int8");
 }
 
-DetectionList ObjectDetector::run(const Frame& frame)
+DetectionList ObjectDetector::run(const Frame& frame, bool* outBackpressureSkipped)
 {
+    if (outBackpressureSkipped)
+        *outBackpressureSkipped = false;
     try
     {
-        return runImpl(frame);
+        return runImpl(frame, outBackpressureSkipped);
     }
     catch (const std::exception& e)
     {
@@ -251,7 +259,7 @@ DetectionList ObjectDetector::run(const Frame& frame)
     }
 }
 
-void ObjectDetector::preprocessFrame(const Frame& frame)
+void ObjectDetector::preprocessFrame(const Frame& frame, tflite::Interpreter* interpreter)
 {
     if (!frame.yData || !frame.uData || !frame.vData || frame.width <= 0 || frame.height <= 0)
         throw InferenceError("Empty YUV420 input frame.");
@@ -307,6 +315,9 @@ void ObjectDetector::preprocessFrame(const Frame& frame)
         m_scaledU.resize(static_cast<size_t>(dstChromaW) * dstChromaH);
         m_scaledV.resize(static_cast<size_t>(dstChromaW) * dstChromaH);
 
+        const libyuv::FilterMode filterMode =
+            (srcW < dstW * 2 && srcH < dstH * 2) ? libyuv::kFilterBilinear : libyuv::kFilterBox;
+
         libyuv::I420Scale(
             yPlane, yStride,
             uPlane, uStride,
@@ -316,7 +327,7 @@ void ObjectDetector::preprocessFrame(const Frame& frame)
             m_scaledU.data(), dstChromaW,
             m_scaledV.data(), dstChromaW,
             dstW, dstH,
-            libyuv::kFilterBox);
+            filterMode);
 
         yPlane = m_scaledY.data();
         uPlane = m_scaledU.data();
@@ -326,7 +337,7 @@ void ObjectDetector::preprocessFrame(const Frame& frame)
         vStride = dstChromaW;
     }
 
-    TfLiteTensor* inputTensor = m_interpreter->input_tensor(0);
+    TfLiteTensor* inputTensor = interpreter->input_tensor(0);
     if (m_inputType == kTfLiteUInt8 && !m_inputIsNchw)
     {
         libyuv::I420ToRAW(
@@ -443,15 +454,15 @@ void ObjectDetector::preprocessFrame(const Frame& frame)
     }
 }
 
-DetectionList ObjectDetector::postprocessSsd(int64_t timestampUs) const
+DetectionList ObjectDetector::postprocessSsd(int64_t timestampUs, const tflite::Interpreter* interpreter) const
 {
-    if (m_interpreter->outputs().size() < 4)
+    if (interpreter->outputs().size() < 4)
         throw InferenceError("SSD model expected 4 output tensors.");
 
-    const TfLiteTensor* boxesTensor = m_interpreter->output_tensor(0);
-    const TfLiteTensor* classesTensor = m_interpreter->output_tensor(1);
-    const TfLiteTensor* scoresTensor = m_interpreter->output_tensor(2);
-    const TfLiteTensor* countTensor = m_interpreter->output_tensor(3);
+    const TfLiteTensor* boxesTensor = interpreter->output_tensor(0);
+    const TfLiteTensor* classesTensor = interpreter->output_tensor(1);
+    const TfLiteTensor* scoresTensor = interpreter->output_tensor(2);
+    const TfLiteTensor* countTensor = interpreter->output_tensor(3);
 
     if (!boxesTensor || !classesTensor || !scoresTensor || !countTensor ||
         !boxesTensor->dims || boxesTensor->dims->size < 3 || boxesTensor->dims->data[2] < 4 ||
@@ -491,12 +502,12 @@ DetectionList ObjectDetector::postprocessSsd(int64_t timestampUs) const
     return result;
 }
 
-DetectionList ObjectDetector::postprocessYolov8(int64_t timestampUs) const
+DetectionList ObjectDetector::postprocessYolov8(int64_t timestampUs, const tflite::Interpreter* interpreter) const
 {
-    if (m_interpreter->outputs().empty())
+    if (interpreter->outputs().empty())
         throw InferenceError("YOLOv8 model has no output tensors.");
 
-    const TfLiteTensor* outputTensor = m_interpreter->output_tensor(0);
+    const TfLiteTensor* outputTensor = interpreter->output_tensor(0);
     const TfLiteIntArray* dims = outputTensor ? outputTensor->dims : nullptr;
     if (!dims || dims->size != 3 || dims->data[1] <= 0 || dims->data[2] <= 0)
         throw InferenceError("YOLOv8 expected non-empty 3D output tensor.");
@@ -650,12 +661,12 @@ DetectionList ObjectDetector::postprocessYolov8(int64_t timestampUs) const
     return result;
 }
 
-DetectionList ObjectDetector::postprocessYolo26n(int64_t timestampUs) const
+DetectionList ObjectDetector::postprocessYolo26n(int64_t timestampUs, const tflite::Interpreter* interpreter) const
 {
-    if (m_interpreter->outputs().empty())
+    if (interpreter->outputs().empty())
         throw InferenceError("YOLO26n model has no output tensors.");
 
-    const TfLiteTensor* outputTensor = m_interpreter->output_tensor(0);
+    const TfLiteTensor* outputTensor = interpreter->output_tensor(0);
     const TfLiteIntArray* dims = outputTensor ? outputTensor->dims : nullptr;
     if (!dims || dims->size != 3 || dims->data[1] < 0 || dims->data[2] < 6)
         throw InferenceError("YOLO26n expected [1, N, 6] output tensor.");
@@ -711,34 +722,67 @@ DetectionList ObjectDetector::postprocessYolo26n(int64_t timestampUs) const
     return result;
 }
 
-DetectionList ObjectDetector::runImpl(const Frame& frame)
+DetectionList ObjectDetector::runImpl(const Frame& frame, bool* outBackpressureSkipped)
 {
     if (!m_config)
         throw InferenceError("Config is not set.");
+    if (m_config->modelType == ModelType::none)
+        return {};
+    if (!m_pipeline)
+        throw InferenceError("LiteRT pipeline is not set.");
 
     using namespace std::chrono;
     const auto startTime = high_resolution_clock::now();
 
-    preprocessFrame(frame);
-
+    const bool sharedEdgeTpu = (m_config->accelerator == Accelerator::edgetpu);
+    InferenceScheduler::ScopedSlot edgeTpuSlot;
+    if (sharedEdgeTpu)
     {
-        auto inferenceSlot = InferenceScheduler::instance().acquire(
+        edgeTpuSlot = InferenceScheduler::instance().acquire(
             m_config->accelerator, m_config->threadCount);
-        if (m_interpreter->Invoke() != kTfLiteOk)
+        if (!edgeTpuSlot)
+        {
+            if (outBackpressureSkipped)
+                *outBackpressureSkipped = true;
+            return {};
+        }
+    }
+
+    auto interp = m_pipeline->checkout();
+    preprocessFrame(frame, interp.get());
+
+    if (sharedEdgeTpu)
+    {
+        if (interp->Invoke() != kTfLiteOk)
+            throw InferenceError("LiteRT Invoke() failed.");
+    }
+    else
+    {
+        auto cpuSlot = InferenceScheduler::instance().acquire(
+            m_config->accelerator, m_config->threadCount);
+        if (!cpuSlot)
+        {
+            if (outBackpressureSkipped)
+                *outBackpressureSkipped = true;
+            return {};
+        }
+        if (interp->Invoke() != kTfLiteOk)
             throw InferenceError("LiteRT Invoke() failed.");
     }
 
     DetectionList result;
     switch (m_config->modelType)
     {
+        case ModelType::none:
+            break;
         case ModelType::ssdMobiledet:
-            result = postprocessSsd(frame.timestampUs);
+            result = postprocessSsd(frame.timestampUs, interp.get());
             break;
         case ModelType::yolov8:
-            result = postprocessYolov8(frame.timestampUs);
+            result = postprocessYolov8(frame.timestampUs, interp.get());
             break;
         case ModelType::yolo26n:
-            result = postprocessYolo26n(frame.timestampUs);
+            result = postprocessYolo26n(frame.timestampUs, interp.get());
             break;
     }
 

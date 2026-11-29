@@ -3,8 +3,10 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <mutex>
 #include <thread>
 
@@ -15,14 +17,18 @@ namespace nx::vms_server_plugins::analytics::nx_litert_plugin {
 /**
  * Coordinates inference execution across all DeviceAgent instances so multiple
  * cameras share CPU cores without thread oversubscription and serialize access
- * to a single USB Coral EdgeTPU fairly in FIFO order.
+ * to a single USB Coral EdgeTPU fairly in FIFO order, with bounded wait
+ * backpressure to avoid stalling Nx Server frame delivery under burst load.
  */
 class InferenceScheduler
 {
 public:
+    static constexpr std::chrono::milliseconds kDefaultMaxWait{50};
+
     class ScopedSlot
     {
     public:
+        ScopedSlot() noexcept = default;
         ScopedSlot(const ScopedSlot&) = delete;
         ScopedSlot& operator=(const ScopedSlot&) = delete;
 
@@ -32,16 +38,30 @@ public:
             other.m_gate = nullptr;
         }
 
+        ScopedSlot& operator=(ScopedSlot&& other) noexcept
+        {
+            if (this != &other)
+            {
+                if (m_gate)
+                    m_gate->release();
+                m_gate = other.m_gate;
+                other.m_gate = nullptr;
+            }
+            return *this;
+        }
+
         ~ScopedSlot()
         {
             if (m_gate)
                 m_gate->release();
         }
 
+        explicit operator bool() const noexcept { return m_gate != nullptr; }
+
     private:
         friend class InferenceScheduler;
         struct QueueGate;
-        explicit ScopedSlot(QueueGate* gate) : m_gate(gate) {}
+        explicit ScopedSlot(QueueGate* gate) noexcept : m_gate(gate) {}
         QueueGate* m_gate = nullptr;
     };
 
@@ -51,12 +71,16 @@ public:
         return scheduler;
     }
 
-    ScopedSlot acquire(Accelerator accelerator, int perCameraThreadCount)
+    ScopedSlot acquire(
+        Accelerator accelerator,
+        int perCameraThreadCount,
+        std::chrono::milliseconds maxWait = kDefaultMaxWait)
     {
         if (accelerator == Accelerator::edgetpu)
         {
-            m_edgeTpuGate.acquire(1);
-            return ScopedSlot(&m_edgeTpuGate);
+            return m_edgeTpuGate.acquire(1, maxWait)
+                ? ScopedSlot(&m_edgeTpuGate)
+                : ScopedSlot();
         }
 
         const int totalCores = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
@@ -66,8 +90,9 @@ public:
         const size_t maxConcurrentCpu = static_cast<size_t>(
             std::max(1, totalCores / std::max(1, threadsPerJob)));
 
-        m_cpuGate.acquire(maxConcurrentCpu);
-        return ScopedSlot(&m_cpuGate);
+        return m_cpuGate.acquire(maxConcurrentCpu, maxWait)
+            ? ScopedSlot(&m_cpuGate)
+            : ScopedSlot();
     }
 
 private:
@@ -75,20 +100,37 @@ private:
     {
         std::mutex mutex;
         std::condition_variable cv;
-        uint64_t nextTicket = 0;
-        uint64_t nowServing = 0;
+        uint64_t nextId = 0;
+        std::deque<uint64_t> waiters;
         size_t activeCount = 0;
 
-        void acquire(size_t maxConcurrent)
+        bool acquire(size_t maxConcurrent, std::chrono::milliseconds maxWait)
         {
             std::unique_lock<std::mutex> lock(mutex);
-            const uint64_t myTicket = nextTicket++;
-            cv.wait(lock, [&] {
-                return myTicket == nowServing && activeCount < maxConcurrent;
-            });
-            ++nowServing;
+            const uint64_t id = nextId++;
+            waiters.push_back(id);
+
+            auto ready = [&] {
+                return !waiters.empty() && waiters.front() == id && activeCount < maxConcurrent;
+            };
+
+            const bool ok = (maxWait.count() <= 0)
+                ? (cv.wait(lock, ready), true)
+                : cv.wait_for(lock, maxWait, ready);
+
+            if (!ok)
+            {
+                auto it = std::find(waiters.begin(), waiters.end(), id);
+                if (it != waiters.end())
+                    waiters.erase(it);
+                cv.notify_all();
+                return false;
+            }
+
+            waiters.pop_front();
             ++activeCount;
             cv.notify_all();
+            return true;
         }
 
         void release()

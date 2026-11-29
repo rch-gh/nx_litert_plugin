@@ -15,6 +15,7 @@ using namespace std::chrono_literals;
 
 enum class ModelType
 {
+    none,
     ssdMobiledet,
     yolov8,
     yolo26n,
@@ -36,7 +37,7 @@ struct Config
         static constexpr float kMinMotionPercentage = 1.0F;
         static constexpr float kMaxMotionPercentage = 80.0F;
         static constexpr std::chrono::seconds kMinIntervalBetweenTracks = 5s;
-        static constexpr ModelType kModelType = ModelType::ssdMobiledet;
+        static constexpr ModelType kModelType = ModelType::none;
         static constexpr Accelerator kAccelerator = Accelerator::cpu;
         static constexpr const char* kEdgeTpuPerformance = "Max";
         static constexpr bool kDetectPerson = true;
