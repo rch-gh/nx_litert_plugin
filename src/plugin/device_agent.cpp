@@ -41,7 +41,9 @@ using namespace std::string_literals;
 
 Ptr<ObjectMetadataPacket> convertDetectionsToObjectMetadataPacket(
     const DetectionList& detections,
-    int64_t timestampUs)
+    int64_t timestampUs,
+    int64_t durationUs,
+    DeviceAgent::TrackColorAssigner* colorAssigner)
 {
     if (detections.empty())
         return nullptr;
@@ -65,10 +67,27 @@ Ptr<ObjectMetadataPacket> convertDetectionsToObjectMetadataPacket(
             IAttribute::Type::string,
             "Movement",
             detection->isStationary ? "Stationary" : "Moving"));
+        if (colorAssigner)
+        {
+            const auto visual = colorAssigner->infoFor(*detection, timestampUs);
+            if (visual.id > 0)
+            {
+                objectMetadata->addAttribute(makePtr<Attribute>(
+                    IAttribute::Type::string,
+                    "ID",
+                    std::to_string(visual.id)));
+            }
+            objectMetadata->addAttribute(makePtr<Attribute>(
+                IAttribute::Type::string,
+                "nx.sys.color",
+                visual.color));
+        }
 
         objectMetadataPacket->addItem(objectMetadata);
     }
     objectMetadataPacket->setTimestampUs(timestampUs);
+    if (durationUs > 0)
+        objectMetadataPacket->setDurationUs(durationUs);
 
     return objectMetadataPacket;
 }
@@ -118,13 +137,17 @@ MetadataPacketList convertEventsToEventMetadataPackets(const EventList& events)
 
 MetadataPacketList convertObjectDetectionResultToMetadataPacketList(
     const ObjectDetectionProcessor::Result& objectDetectionResult,
-    int64_t timestampUs)
+    int64_t timestampUs,
+    int64_t durationUs = 0,
+    DeviceAgent::TrackColorAssigner* colorAssigner = nullptr)
 {
     MetadataPacketList result;
 
     const Ptr<IMetadataPacket> objectMetadataPacket = convertDetectionsToObjectMetadataPacket(
         objectDetectionResult.detections,
-        timestampUs);
+        timestampUs,
+        durationUs,
+        colorAssigner);
     if (objectMetadataPacket)
         result.push_back(objectMetadataPacket);
 
@@ -155,6 +178,167 @@ MetadataPacketList convertObjectDetectionResultToMetadataPacketList(
 //-------------------------------------------------------------------------------------------------
 // public
 
+static float normalizedBoxIoU(const Rect& a, const Rect& b) noexcept
+{
+    const float x1 = std::max(a.min_corner().x(), b.min_corner().x());
+    const float y1 = std::max(a.min_corner().y(), b.min_corner().y());
+    const float x2 = std::min(a.max_corner().x(), b.max_corner().x());
+    const float y2 = std::min(a.max_corner().y(), b.max_corner().y());
+    if (x2 <= x1 || y2 <= y1)
+        return 0.0F;
+    const float inter = (x2 - x1) * (y2 - y1);
+    const float areaA = std::max(0.0F, a.max_corner().x() - a.min_corner().x()) *
+                        std::max(0.0F, a.max_corner().y() - a.min_corner().y());
+    const float areaB = std::max(0.0F, b.max_corner().x() - b.min_corner().x()) *
+                        std::max(0.0F, b.max_corner().y() - b.min_corner().y());
+    const float uni = areaA + areaB - inter;
+    return uni > 0.0F ? (inter / uni) : 0.0F;
+}
+
+static std::string formatHexRgb(uint8_t r, uint8_t g, uint8_t b) noexcept
+{
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out = "#000000";
+    out[1] = kHex[(r >> 4) & 0xF];
+    out[2] = kHex[r & 0xF];
+    out[3] = kHex[(g >> 4) & 0xF];
+    out[4] = kHex[g & 0xF];
+    out[5] = kHex[(b >> 4) & 0xF];
+    out[6] = kHex[b & 0xF];
+    return out;
+}
+
+DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner::infoFor(
+    const Detection& detection,
+    int64_t nowUs) noexcept
+{
+    static constexpr const char* kPalette[] = {
+        "Green",
+        "Cyan",
+        "Orange",
+        "Yellow",
+        "Magenta",
+        "Blue",
+        "Purple",
+        "Red",
+    };
+    constexpr size_t kPaletteSize = sizeof(kPalette) / sizeof(kPalette[0]);
+
+    auto baseOffsetForType = [&](const std::string& typeId) -> size_t {
+        if (typeId == kVehicleObjectType)
+            return 1;
+        if (typeId == kAnimalObjectType)
+            return 2;
+        if (typeId == kObjectObjectType)
+            return 3;
+        return 0;
+    };
+
+    const nx::sdk::Uuid& trackId = detection.trackId;
+    if (!trackId.isNull())
+    {
+        if (const auto it = infoByTrack.find(trackId); it != infoByTrack.end())
+        {
+            it->second.lastBox = detection.boundingBox;
+            if (detection.hasDominantColor)
+            {
+                if (!it->second.hasDomColor)
+                {
+                    it->second.domR = detection.domR;
+                    it->second.domG = detection.domG;
+                    it->second.domB = detection.domB;
+                    it->second.hasDomColor = true;
+                }
+                else
+                {
+                    it->second.domR = static_cast<uint8_t>(
+                        (static_cast<int>(it->second.domR) * 3 + static_cast<int>(detection.domR) + 2) >> 2);
+                    it->second.domG = static_cast<uint8_t>(
+                        (static_cast<int>(it->second.domG) * 3 + static_cast<int>(detection.domG) + 2) >> 2);
+                    it->second.domB = static_cast<uint8_t>(
+                        (static_cast<int>(it->second.domB) * 3 + static_cast<int>(detection.domB) + 2) >> 2);
+                }
+                it->second.color = formatHexRgb(it->second.domR, it->second.domG, it->second.domB);
+            }
+            return it->second;
+        }
+    }
+
+    TrackVisualInfo info;
+    info.objectTypeId = detection.objectTypeId;
+    info.lastBox = detection.boundingBox;
+    if (detection.hasDominantColor)
+    {
+        info.domR = detection.domR;
+        info.domG = detection.domG;
+        info.domB = detection.domB;
+        info.hasDomColor = true;
+        info.color = formatHexRgb(info.domR, info.domG, info.domB);
+    }
+    else
+    {
+        auto& typeIdx = nextIndexByType[detection.objectTypeId];
+        const size_t paletteIndex = (baseOffsetForType(detection.objectTypeId) + typeIdx++) % kPaletteSize;
+        info.color = kPalette[paletteIndex];
+    }
+
+    if (!trackId.isNull())
+    {
+        constexpr size_t kMaxTrackedColors = 256;
+        while (infoByTrack.size() >= kMaxTrackedColors && !trackOrder.empty())
+        {
+            if (const auto oldIt = infoByTrack.find(trackOrder.front()); oldIt != infoByTrack.end())
+            {
+                activeIds.erase(oldIt->second.id);
+                infoByTrack.erase(oldIt);
+            }
+            trackOrder.pop_front();
+        }
+        releaseExpiredRetired(nowUs);
+
+        // Re-link to a recently-retired track at the same position (e.g., stopped -> moved again).
+        constexpr int64_t kSpatialReacquireWindowUs = 30000000LL; // 30 s
+        uint64_t reacquiredId = 0;
+        float bestIou = 0.40F;
+        auto bestRetiredIt = retiredIds.end();
+        for (auto rIt = retiredIds.begin(); rIt != retiredIds.end(); ++rIt)
+        {
+            if ((nowUs - rIt->retiredAtUs) <= kSpatialReacquireWindowUs &&
+                rIt->objectTypeId == detection.objectTypeId)
+            {
+                const float iou = normalizedBoxIoU(rIt->lastBox, detection.boundingBox);
+                if (iou >= bestIou)
+                {
+                    bestIou = iou;
+                    bestRetiredIt = rIt;
+                }
+            }
+        }
+        if (bestRetiredIt != retiredIds.end())
+        {
+            reacquiredId = bestRetiredIt->id;
+            retiredIds.erase(bestRetiredIt);
+        }
+
+        if (reacquiredId > 0)
+        {
+            info.id = reacquiredId;
+        }
+        else
+        {
+            uint64_t lowestId = 1;
+            while (activeIds.count(lowestId))
+                ++lowestId;
+            info.id = lowestId;
+            activeIds.insert(info.id);
+        }
+        infoByTrack.emplace(trackId, info);
+        trackOrder.push_back(trackId);
+    }
+
+    return info;
+}
+
 DeviceAgent::DeviceAgent(Engine* engine, const nx::sdk::IDeviceInfo* deviceInfo) noexcept
     :
     ConsumingDeviceAgent(deviceInfo, NX_DEBUG_ENABLE_OUTPUT),
@@ -164,6 +348,18 @@ DeviceAgent::DeviceAgent(Engine* engine, const nx::sdk::IDeviceInfo* deviceInfo)
     m_cameraPhaseHash = (deviceId && deviceId[0] != '\0')
         ? std::hash<std::string>{}(deviceId)
         : reinterpret_cast<uintptr_t>(this);
+    m_workerThread = std::thread(&DeviceAgent::workerLoop, this);
+}
+
+DeviceAgent::~DeviceAgent() noexcept
+{
+    stopWorker();
+}
+
+void DeviceAgent::finalize()
+{
+    stopWorker();
+    ConsumingDeviceAgent::finalize();
 }
 
 std::string DeviceAgent::manifestString() const noexcept
@@ -219,20 +415,35 @@ R"json(
                 "id": ")json" + StoppedObject::kType + R"json(",
                 "name": ")json" + StoppedObject::kName + R"json("
             }
+        ],
+        "objectTypes": [
+            {
+                "id": ")json" + kObjectObjectType + R"json(",
+                "name": "Object",
+                "attributes": [
+                    { "name": "ID", "type": "String" },
+                    { "name": "Type", "type": "String" },
+                    { "name": "Movement", "type": "String" }
+                ]
+            }
         ]
     },
    "supportedTypes": [
         {
             "objectTypeId": ")json" + kPersonObjectType + R"json(",
-            "attributes": [ "Movement" ]
+            "attributes": [ "ID", "Movement" ]
         },
         {
             "objectTypeId": ")json" + kVehicleObjectType + R"json(",
-            "attributes": [ "Type", "Movement" ]
+            "attributes": [ "ID", "Type", "Movement" ]
         },
         {
             "objectTypeId": ")json" + kAnimalObjectType + R"json(",
-            "attributes": [ "Type", "Movement" ]
+            "attributes": [ "ID", "Type", "Movement" ]
+        },
+        {
+            "objectTypeId": ")json" + kObjectObjectType + R"json(",
+            "attributes": [ "ID", "Type", "Movement" ]
         },
         {
             "eventTypeId": ")json" + PersonDetected::kType + R"json("
@@ -273,7 +484,6 @@ R"json(
 
 Result<const ISettingsResponse*> DeviceAgent::settingsReceived()
 {
-    std::lock_guard<std::mutex> lock(m_processingMutex);
     try {
         parseSettings();
     } catch (std::exception const &e) {
@@ -284,42 +494,49 @@ Result<const ISettingsResponse*> DeviceAgent::settingsReceived()
 
 bool DeviceAgent::pushUncompressedVideoFrame(Ptr<const IUncompressedVideoFrame> videoFrame) noexcept
 {
-    std::lock_guard<std::mutex> lock(m_processingMutex);
-    if (m_frameIndex < 0 && videoFrame)
+    if (!videoFrame)
+        return true;
+
+    if (!m_loggedFirstFrame.exchange(true, std::memory_order_acq_rel))
     {
         NX_PRINT << "First video frame received: "
                  << videoFrame->width() << "x" << videoFrame->height()
                  << " planes=" << videoFrame->planeCount()
                  << " ts=" << videoFrame->timestampUs()
-                 << " modelType=" << (m_config ? static_cast<int>(m_config->modelType) : -1)
+                 << " modelType=" << m_activeModelType.load(std::memory_order_acquire)
                  << " globalEnabled=" << (m_engine && m_engine->isGlobalProcessingEnabled() ? "true" : "false");
     }
 
-    if (!m_config || m_config->modelType == ModelType::none || !m_objectDetectionProcessor)
+    if (!m_activeForProcessing.load(std::memory_order_acquire) ||
+        !m_engine || !m_engine->isGlobalProcessingEnabled())
         return true;
 
-    m_terminated = m_terminated || m_objectDetectionProcessor->isTerminated();
-    if (m_terminated)
+    if (!m_loggedFirstActiveFrame.exchange(true, std::memory_order_acq_rel))
     {
-        if (!m_terminatedPrevious)
+        NX_PRINT << "First active frame for processing: "
+                 << videoFrame->width() << "x" << videoFrame->height()
+                 << " modelType=" << m_activeModelType.load(std::memory_order_acquire)
+                 << " engine=" << (m_activeIsEdgeTpu.load(std::memory_order_acquire) ? "EdgeTPU" : "LiteRT");
+    }
+
+    if (m_terminated.load(std::memory_order_acquire))
+    {
+        if (!m_terminatedPrevious.exchange(true, std::memory_order_acq_rel))
         {
             reportCriticalError(
                 "Plugin is in broken state.",
                 "Disable the plugin.");
-            m_terminatedPrevious = true;
         }
         return true;
     }
 
-    using namespace std::chrono;
-    const auto startTime = high_resolution_clock::now();
-
-    processFrame(videoFrame);
-
-    const auto finishTime = high_resolution_clock::now();
-    const auto duration = duration_cast<milliseconds>(finishTime - startTime);
-    // Uncomment the line below for frame processing performance troubleshooting
-    //NX_OUTPUT << "Frame processing duration: " << duration.count() << " ms.";
+    {
+        std::lock_guard<std::mutex> queueLock(m_queueMutex);
+        recordMotionMetadataLocked(videoFrame.get());
+        bufferFrameLocked(videoFrame.get(), m_nextEnqueueFrameIndex++);
+        m_newestFrameTimestampUs = videoFrame->timestampUs();
+    }
+    m_queueCv.notify_one();
 
     return true;
 }
@@ -471,7 +688,10 @@ float calcMotionStats(
 } // namespace
 
 bool DeviceAgent::needToDetectObjects(
-    const IUncompressedVideoFrame *nxFrame,
+    int64_t frameTimestampUs,
+    const PendingMotionPacket* motionPacket,
+    bool hasSeenMotionMetadata,
+    int64_t latestMotionTimestampUs,
     NormalizedCropRoi* outMotionRoi,
     std::vector<uint8_t>* outMotionMask,
     bool* outResetMotionHistory,
@@ -482,64 +702,243 @@ bool DeviceAgent::needToDetectObjects(
             *outSkipReason = reason;
     };
 
-    const int64_t timestampUs = nxFrame->timestampUs();
-    if (m_nextInferenceTimestampUs > 0 && timestampUs < m_nextInferenceTimestampUs)
+    auto skipOrRefreshIdleTrack = [&](SkipReason reason, bool resetHistory) {
+        if (m_objectDetectionProcessor && m_objectDetectionProcessor->hasActiveTracks())
+        {
+            const int64_t idleRefreshIntervalUs = std::min<int64_t>(
+                1000000LL,
+                std::max<int64_t>(
+                    500000LL,
+                    (static_cast<int64_t>(m_config->minIntervalBetweenTracks.count()) * 1000000LL) / 4));
+            if (m_lastInferenceTimestampUs == 0 ||
+                (frameTimestampUs - m_lastInferenceTimestampUs) >= idleRefreshIntervalUs)
+            {
+                if (outMotionRoi) *outMotionRoi = {};
+                if (outMotionMask) outMotionMask->clear();
+                setSkip(SkipReason::none);
+                return true;
+            }
+        }
+        if (resetHistory && outResetMotionHistory)
+            *outResetMotionHistory = true;
+        setSkip(reason);
+        return false;
+    };
+
+    if (m_nextInferenceTimestampUs > 0 && frameTimestampUs < m_nextInferenceTimestampUs)
     {
         setSkip(m_emptyDetectionStreak >= 3 ? SkipReason::backoff : SkipReason::fpsCap);
         return false;
     }
 
-    const Ptr<IList<IMetadataPacket>> metadataPacketList = nxFrame->metadataList();
-    if (metadataPacketList)
+    if (motionPacket)
     {
-        const int metadataPacketCount = metadataPacketList->count();
-        for (int i = 0; i < metadataPacketCount; ++i)
+        if (motionPacket->isEmpty)
         {
-            const auto metadataPacket = metadataPacketList->at(i);
-            const auto motionPacket = metadataPacket->queryInterface<IMotionMetadataPacket>();
-            if (motionPacket)
+            if (m_config->minMotionPercentage <= 0.0F)
             {
-                if (motionPacket->isEmpty())
-                {
-                    if (m_config->minMotionPercentage <= 0.0F)
-                    {
-                        if (outMotionRoi) *outMotionRoi = {};
-                        if (outMotionMask) outMotionMask->clear();
-                        setSkip(SkipReason::none);
-                        return true;
-                    }
-                    if (outResetMotionHistory) *outResetMotionHistory = true;
-                    setSkip(SkipReason::noMotion);
-                    return false;
-                }
-                const float motionPct = calcMotionStats(
-                    motionPacket.get(), m_configuredRoiBounds, outMotionRoi, outMotionMask);
-                if (motionPct < m_config->minMotionPercentage ||
-                    motionPct > m_config->maxMotionPercentage ||
-                    (m_config->minMotionPercentage > 0.0F && motionPct <= 0.0F))
-                {
-                    if (outResetMotionHistory) *outResetMotionHistory = true;
-                    setSkip(SkipReason::noMotion);
-                    return false;
-                }
-                if (outMotionMask && !m_previousMotionMask.empty() && *outMotionMask == m_previousMotionMask)
-                {
-                    setSkip(SkipReason::identicalMask);
-                    return false;
-                }
-
+                if (outMotionRoi) *outMotionRoi = {};
+                if (outMotionMask) outMotionMask->clear();
                 setSkip(SkipReason::none);
                 return true;
             }
+            return skipOrRefreshIdleTrack(SkipReason::noMotion, true);
         }
+
+        const float motionPct = motionPacket->motionPct;
+        if (motionPct < m_config->minMotionPercentage ||
+            motionPct > m_config->maxMotionPercentage ||
+            (m_config->minMotionPercentage > 0.0F && motionPct <= 0.0F))
+        {
+            return skipOrRefreshIdleTrack(SkipReason::noMotion, true);
+        }
+
+        if (outMotionMask)
+            *outMotionMask = motionPacket->motionMask;
+        if (outMotionMask && !m_previousMotionMask.empty() && *outMotionMask == m_previousMotionMask)
+        {
+            return skipOrRefreshIdleTrack(SkipReason::identicalMask, false);
+        }
+
+        if (outMotionRoi)
+            *outMotionRoi = motionPacket->motionRoi;
+        setSkip(SkipReason::none);
+        return true;
     }
 
-    // No IMotionMetadataPacket on this stream (e.g., Virtual Camera or Motion Detection disabled):
-    // run full-frame inference paced by detectionFrequencyFps.
+    // If this stream produces IMotionMetadataPackets and the motion watermark has already
+    // passed this frame without any motion packet near it, treat it as no-motion when
+    // minMotionPercentage > 0.
+    if (hasSeenMotionMetadata &&
+        frameTimestampUs <= latestMotionTimestampUs &&
+        m_config->minMotionPercentage > 0.0F)
+    {
+        return skipOrRefreshIdleTrack(SkipReason::noMotion, true);
+    }
+
+    // No IMotionMetadataPacket on this stream (e.g., Virtual Camera, Motion Detection disabled,
+    // or motion lag fallback timeout): run full-frame inference paced by detectionFrequencyFps.
     if (outMotionRoi) *outMotionRoi = {};
     if (outMotionMask) outMotionMask->clear();
     setSkip(SkipReason::none);
     return true;
+}
+
+void DeviceAgent::recordMotionMetadataLocked(const IUncompressedVideoFrame* nxFrame) noexcept
+{
+    if (!nxFrame)
+        return;
+
+    const Ptr<IList<IMetadataPacket>> metadataPacketList = nxFrame->metadataList();
+    if (!metadataPacketList)
+        return;
+
+    const int64_t frameTs = nxFrame->timestampUs();
+    const int metadataPacketCount = metadataPacketList->count();
+    for (int i = 0; i < metadataPacketCount; ++i)
+    {
+        const auto metadataPacket = metadataPacketList->at(i);
+        const auto motionPacket = metadataPacket->queryInterface<IMotionMetadataPacket>();
+        if (!motionPacket)
+            continue;
+
+        const int64_t motionTs = motionPacket->timestampUs() > 0
+            ? motionPacket->timestampUs()
+            : frameTs;
+        m_hasSeenMotionMetadata = true;
+        if (motionTs > m_latestMotionTimestampUs)
+            m_latestMotionTimestampUs = motionTs;
+
+        if (!m_loggedMotionLag && motionTs < frameTs)
+        {
+            m_loggedMotionLag = true;
+            NX_PRINT << "Motion metadata lag detected: "
+                     << ((frameTs - motionTs) / 1000.0)
+                     << " ms (delaying frame drain to stay synchronized)";
+        }
+
+        PendingMotionPacket pending;
+        pending.timestampUs = motionTs;
+        pending.isEmpty = motionPacket->isEmpty();
+        if (!pending.isEmpty)
+        {
+            pending.motionPct = calcMotionStats(
+                motionPacket.get(),
+                m_queueConfiguredRoiBounds,
+                &pending.motionRoi,
+                &pending.motionMask);
+        }
+
+        if (!m_pendingMotion.empty() && m_pendingMotion.back().timestampUs == motionTs)
+        {
+            m_pendingMotion.back() = std::move(pending);
+        }
+        else
+        {
+            m_pendingMotion.push_back(std::move(pending));
+            constexpr size_t kMaxPendingMotion = 120;
+            while (m_pendingMotion.size() > kMaxPendingMotion)
+                m_pendingMotion.pop_front();
+        }
+    }
+}
+
+void DeviceAgent::bufferFrameLocked(const IUncompressedVideoFrame* nxFrame, int64_t frameIndex) noexcept
+{
+    if (!nxFrame || nxFrame->planeCount() < 3)
+        return;
+
+    const int w = nxFrame->width();
+    const int h = nxFrame->height();
+    const int yStride = nxFrame->lineSize(0);
+    const int uStride = nxFrame->lineSize(1);
+    const int vStride = nxFrame->lineSize(2);
+    const uint8_t* yPtr = reinterpret_cast<const uint8_t*>(nxFrame->data(0));
+    const uint8_t* uPtr = reinterpret_cast<const uint8_t*>(nxFrame->data(1));
+    const uint8_t* vPtr = reinterpret_cast<const uint8_t*>(nxFrame->data(2));
+    if (!yPtr || !uPtr || !vPtr || yStride < w || uStride <= 0 || vStride <= 0)
+        return;
+
+    const int chromaH = (h + 1) / 2;
+    const size_t yBytes = static_cast<size_t>(yStride) * h;
+    const size_t uBytes = static_cast<size_t>(uStride) * chromaH;
+    const size_t vBytes = static_cast<size_t>(vStride) * chromaH;
+
+    constexpr size_t kMaxBufferedFrames = 60;
+    while (m_frameBuffer.size() >= kMaxBufferedFrames)
+    {
+        if (m_recycledFrameBuffers.size() < kMaxBufferedFrames)
+            m_recycledFrameBuffers.push_back(std::move(m_frameBuffer.front()));
+        m_frameBuffer.pop_front();
+    }
+
+    BufferedYuvFrame buf;
+    if (!m_recycledFrameBuffers.empty())
+    {
+        buf = std::move(m_recycledFrameBuffers.back());
+        m_recycledFrameBuffers.pop_back();
+    }
+
+    buf.width = w;
+    buf.height = h;
+    buf.timestampUs = nxFrame->timestampUs();
+    buf.frameIndex = frameIndex;
+    buf.yStride = yStride;
+    buf.uStride = uStride;
+    buf.vStride = vStride;
+    buf.yData.assign(yPtr, yPtr + yBytes);
+    buf.uData.assign(uPtr, uPtr + uBytes);
+    buf.vData.assign(vPtr, vPtr + vBytes);
+    buf.enqueuedAt = std::chrono::steady_clock::now();
+    m_frameBuffer.push_back(std::move(buf));
+}
+
+std::optional<DeviceAgent::PendingMotionPacket> DeviceAgent::findMotionForFrameLocked(
+    int64_t frameTimestampUs) noexcept
+{
+    constexpr int64_t kMotionMatchToleranceUs = 150000LL; // 150 ms
+    while (!m_pendingMotion.empty() &&
+           m_pendingMotion.front().timestampUs < frameTimestampUs - kMotionMatchToleranceUs)
+    {
+        m_pendingMotion.pop_front();
+    }
+
+    const PendingMotionPacket* best = nullptr;
+    int64_t bestDiff = kMotionMatchToleranceUs;
+    for (const auto& entry : m_pendingMotion)
+    {
+        const int64_t diff = std::abs(entry.timestampUs - frameTimestampUs);
+        if (diff <= bestDiff)
+        {
+            bestDiff = diff;
+            best = &entry;
+        }
+    }
+    return best ? std::optional<PendingMotionPacket>(*best) : std::nullopt;
+}
+
+bool DeviceAgent::isFrontFrameReadyLocked(std::chrono::steady_clock::time_point now) const noexcept
+{
+    if (m_frameBuffer.empty())
+        return false;
+
+    constexpr int64_t kMaxMotionWaitUs = 1500000LL;        // 1.5 s max lag wait
+    constexpr int64_t kStartupNoMotionGraceUs = 500000LL; // 0.5 s grace when no motion metadata seen
+    constexpr size_t kMaxBufferedFrames = 60;
+
+    if (m_frameBuffer.size() >= kMaxBufferedFrames)
+        return true;
+
+    const BufferedYuvFrame& front = m_frameBuffer.front();
+    const int64_t ageByStreamUs = m_newestFrameTimestampUs - front.timestampUs;
+    const int64_t ageByWallUs = std::chrono::duration_cast<std::chrono::microseconds>(
+        now - front.enqueuedAt).count();
+    const int64_t ageUs = std::max(ageByStreamUs, ageByWallUs);
+
+    if (m_hasSeenMotionMetadata)
+        return front.timestampUs <= m_latestMotionTimestampUs || ageUs >= kMaxMotionWaitUs;
+
+    return ageUs >= kStartupNoMotionGraceUs;
 }
 
 void DeviceAgent::reportCriticalError(
@@ -576,6 +975,10 @@ void DeviceAgent::reportTelemetryIfDue() noexcept
         ? (static_cast<double>(m_telemetry.totalInferenceUs) / static_cast<double>(m_telemetry.inferencesRun) / 1000.0)
         : 0.0;
     const double maxMs = static_cast<double>(m_telemetry.maxInferenceUs) / 1000.0;
+    const double avgLagMs = m_telemetry.framesReceived > 0
+        ? (static_cast<double>(m_telemetry.totalLagUs) / static_cast<double>(m_telemetry.framesReceived) / 1000.0)
+        : 0.0;
+    const double maxLagMs = static_cast<double>(m_telemetry.maxLagUs) / 1000.0;
     const double totalFrames = static_cast<double>(std::max<int64_t>(1, m_telemetry.framesReceived));
     std::string accel = "CPU/XNNPACK";
     if (m_config->accelerator == Accelerator::edgetpu)
@@ -590,12 +993,16 @@ void DeviceAgent::reportTelemetryIfDue() noexcept
     NX_OUTPUT << "Telemetry [" << accel << "]: "
               << "frames=" << m_telemetry.framesReceived
               << ", inferences=" << m_telemetry.inferencesRun
-              << " (" << effFps << " fps, avg=" << avgMs << " ms, max=" << maxMs << " ms)"
+              << " (motionRoi=" << m_telemetry.inferencesMotionRoi
+              << ", fullFrame=" << m_telemetry.inferencesFullFrame
+              << ", " << effFps << " fps, avg=" << avgMs << " ms, max=" << maxMs << " ms)"
               << ", skip={fpsCap=" << (100.0 * m_telemetry.skippedFpsCap / totalFrames) << "%"
               << ", backoff=" << (100.0 * m_telemetry.skippedBackoff / totalFrames) << "%"
               << ", noMotion=" << (100.0 * m_telemetry.skippedNoMotion / totalFrames) << "%"
               << ", sameMask=" << (100.0 * m_telemetry.skippedIdenticalMask / totalFrames) << "%"
-              << ", backpressure=" << (100.0 * m_telemetry.skippedBackpressure / totalFrames) << "%}";
+              << ", backpressure=" << (100.0 * m_telemetry.skippedBackpressure / totalFrames) << "%}"
+              << ", queue=" << m_telemetry.lastQueueDepth
+              << ", lag={avg=" << avgLagMs << " ms, max=" << maxLagMs << " ms}";
 
     m_telemetry.reset(now);
 }
@@ -620,13 +1027,171 @@ void DeviceAgent::updateConfigOnFpsChange(const Frame& frame)
     }
 }
 
-void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexcept
+void DeviceAgent::stopWorker() noexcept
 {
-    if (!nxFrame || nxFrame->width() <= 0 || nxFrame->height() <= 0 ||
-        nxFrame->planeCount() < 3 || !m_objectDetectionProcessor ||
+    {
+        std::lock_guard<std::mutex> queueLock(m_queueMutex);
+        m_stopWorker = true;
+    }
+    m_queueCv.notify_all();
+    if (m_workerThread.joinable())
+        m_workerThread.join();
+}
+
+void DeviceAgent::applyPendingConfig(
+    const std::shared_ptr<const Config>& newConfig,
+    const std::optional<NormalizedCropRoi>& newRoiBounds,
+    uint64_t engineSettingsGen,
+    std::string edgeTpuInfo) noexcept
+{
+    using namespace std::string_literals;
+
+    std::lock_guard<std::mutex> lock(m_processingMutex);
+    try
+    {
+        m_detectionFrequencyFps = newConfig ? newConfig->maxInferenceFps : Config::Default::kDetectionFrequencyFps;
+        m_nextInferenceTimestampUs = 0;
+        m_lastInferenceTimestampUs = 0;
+        m_emptyDetectionStreak = 0;
+        m_previousMotionMask.clear();
+        m_lastFrameTimestampUs.reset();
+        m_telemetry.reset();
+        m_trackColorAssigner.reset();
+        m_engineSettingsGeneration = engineSettingsGen;
+        m_edgeTpuDeviceInfo = std::move(edgeTpuInfo);
+        m_configuredRoiBounds = newRoiBounds;
+
+        if (newConfig)
+        {
+            Config adjusted(*newConfig);
+            adjusted.fps = m_fps;
+            m_config = std::make_shared<const Config>(std::move(adjusted));
+        }
+        else
+        {
+            m_config = nullptr;
+        }
+
+        if (!m_config || m_config->modelType == ModelType::none)
+        {
+            m_objectDetectionProcessor.reset();
+        }
+        else if (!m_objectDetectionProcessor)
+        {
+            m_objectDetectionProcessor = std::make_unique<ObjectDetectionProcessor>(
+                m_engine->pluginHomeDir(), logUtils, m_config);
+        }
+        else
+        {
+            m_objectDetectionProcessor->setConfig(m_config);
+        }
+    }
+    catch (const std::exception& e)
+    {
+        reportCriticalError(
+            "Error loading plugin.",
+            "Error loading plugin: "s + e.what());
+        m_terminated.store(true, std::memory_order_release);
+        m_activeForProcessing.store(false, std::memory_order_release);
+        m_config = nullptr;
+    }
+}
+
+void DeviceAgent::workerLoop() noexcept
+{
+    constexpr size_t kMaxBufferedFrames = 60;
+
+    while (true)
+    {
+        BufferedYuvFrame buffered;
+        std::optional<PendingMotionPacket> matchedMotion;
+        bool hasSeenMotion = false;
+        int64_t latestMotionTs = 0;
+        bool hasPendingConfig = false;
+        std::shared_ptr<const Config> pendingConfig;
+        std::optional<NormalizedCropRoi> pendingRoiBounds;
+        uint64_t pendingEngineGen = 0;
+        std::string pendingEdgeTpuInfo;
+
+        {
+            std::unique_lock<std::mutex> queueLock(m_queueMutex);
+            while (!m_stopWorker &&
+                   !m_hasPendingConfig &&
+                   !isFrontFrameReadyLocked(std::chrono::steady_clock::now()))
+            {
+                if (m_frameBuffer.empty())
+                    m_queueCv.wait(queueLock);
+                else
+                    m_queueCv.wait_for(queueLock, std::chrono::milliseconds(50));
+            }
+
+            if (m_stopWorker)
+                break;
+
+            if (m_hasPendingConfig)
+            {
+                hasPendingConfig = true;
+                pendingConfig = std::move(m_pendingConfig);
+                pendingRoiBounds = m_pendingRoiBounds;
+                pendingEngineGen = m_pendingEngineSettingsGen;
+                pendingEdgeTpuInfo = std::move(m_pendingEdgeTpuDeviceInfo);
+                m_hasPendingConfig = false;
+            }
+            else
+            {
+                buffered = std::move(m_frameBuffer.front());
+                m_frameBuffer.pop_front();
+                matchedMotion = findMotionForFrameLocked(buffered.timestampUs);
+                hasSeenMotion = m_hasSeenMotionMetadata;
+                latestMotionTs = m_latestMotionTimestampUs;
+            }
+        }
+
+        if (hasPendingConfig)
+        {
+            applyPendingConfig(
+                pendingConfig,
+                pendingRoiBounds,
+                pendingEngineGen,
+                std::move(pendingEdgeTpuInfo));
+            continue;
+        }
+
+        processBufferedFrame(
+            buffered,
+            matchedMotion ? &(*matchedMotion) : nullptr,
+            hasSeenMotion,
+            latestMotionTs);
+
+        {
+            std::lock_guard<std::mutex> queueLock(m_queueMutex);
+            if (m_recycledFrameBuffers.size() < kMaxBufferedFrames)
+                m_recycledFrameBuffers.push_back(std::move(buffered));
+        }
+    }
+}
+
+void DeviceAgent::processBufferedFrame(
+    BufferedYuvFrame& buffered,
+    const PendingMotionPacket* motionPacket,
+    bool hasSeenMotionMetadata,
+    int64_t latestMotionTimestampUs) noexcept
+{
+    using namespace std::chrono;
+
+    std::lock_guard<std::mutex> lock(m_processingMutex);
+    if (m_terminated.load(std::memory_order_acquire) ||
+        buffered.width <= 0 || buffered.height <= 0 ||
+        !m_objectDetectionProcessor ||
         !m_engine || !m_engine->isGlobalProcessingEnabled() ||
         !m_config || m_config->modelType == ModelType::none)
     {
+        return;
+    }
+
+    if (m_objectDetectionProcessor->isTerminated())
+    {
+        m_terminated.store(true, std::memory_order_release);
         return;
     }
 
@@ -646,14 +1211,24 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
         catch (const std::exception& e)
         {
             reportCriticalError("Error updating global settings.", e.what());
-            m_terminated = true;
+            m_terminated.store(true, std::memory_order_release);
             return;
         }
     }
 
     ++m_frameIndex;
 
-    Frame frame(nxFrame.get(), m_frameIndex);
+    Frame frame(
+        buffered.width,
+        buffered.height,
+        buffered.timestampUs,
+        m_frameIndex,
+        buffered.yData.data(),
+        buffered.yStride,
+        buffered.uData.data(),
+        buffered.uStride,
+        buffered.vData.data(),
+        buffered.vStride);
 
     if (m_frameIndex == 0)
         m_fpsChangeTimestampUs = frame.timestampUs;
@@ -681,8 +1256,10 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
         {
             // Stream reset or prolonged network loss: reset pacing/motion state and flush stale tracks.
             m_nextInferenceTimestampUs = 0;
+            m_lastInferenceTimestampUs = 0;
             m_emptyDetectionStreak = 0;
             m_previousMotionMask.clear();
+            m_trackColorAssigner.reset();
             m_fpsChangeTimestampUs = frame.timestampUs;
             m_mediaStreamStatistics = std::make_unique<nx::sdk::MediaStreamStatistics>();
 
@@ -699,7 +1276,7 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
             catch (const std::exception& e)
             {
                 reportCriticalError("Stream discontinuity error.", e.what());
-                m_terminated = true;
+                m_terminated.store(true, std::memory_order_release);
                 return;
             }
         }
@@ -730,7 +1307,15 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
     bool resetMotionHistory = false;
     SkipReason skipReason = SkipReason::none;
     const bool detectObjects = needToDetectObjects(
-        nxFrame.get(), &frame.motionRoi, &m_currentMotionMask, &resetMotionHistory, &skipReason);
+        frame.timestampUs,
+        motionPacket,
+        hasSeenMotionMetadata,
+        latestMotionTimestampUs,
+        &frame.motionRoi,
+        &m_currentMotionMask,
+        &resetMotionHistory,
+        &skipReason);
+
     if (detectObjects)
     {
         m_previousMotionMask.swap(m_currentMotionMask);
@@ -756,13 +1341,12 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
     const auto inferStart = high_resolution_clock::now();
     try
     {
-        objectDetectionResult = m_objectDetectionProcessor->run(
-            frame, detectObjects);
+        objectDetectionResult = m_objectDetectionProcessor->run(frame, detectObjects);
     }
     catch (const FrameProcessingError& e)
     {
         reportCriticalError("Frame processing error.", e.what());
-        m_terminated = true;
+        m_terminated.store(true, std::memory_order_release);
         return;
     }
 
@@ -784,6 +1368,11 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
             const int64_t inferUs = duration_cast<microseconds>(
                 high_resolution_clock::now() - inferStart).count();
             ++m_telemetry.inferencesRun;
+            m_lastInferenceTimestampUs = frame.timestampUs;
+            if (!frame.motionRoi.isFullFrame())
+                ++m_telemetry.inferencesMotionRoi;
+            else
+                ++m_telemetry.inferencesFullFrame;
             m_telemetry.totalInferenceUs += inferUs;
             m_telemetry.maxInferenceUs = std::max(m_telemetry.maxInferenceUs, inferUs);
 
@@ -805,17 +1394,36 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
 
     try
     {
+        int64_t newestTs = frame.timestampUs;
+        size_t queueDepth = 0;
+        {
+            std::lock_guard<std::mutex> queueLock(m_queueMutex);
+            newestTs = m_newestFrameTimestampUs;
+            queueDepth = m_frameBuffer.size();
+        }
+        const int64_t lagUs = std::max<int64_t>(0, newestTs - frame.timestampUs);
+        m_telemetry.totalLagUs += lagUs;
+        m_telemetry.maxLagUs = std::max(m_telemetry.maxLagUs, lagUs);
+        m_telemetry.lastQueueDepth = queueDepth;
+        const int64_t packetDurationUs = std::min<int64_t>(
+            2000000LL,
+            (1000000LL / std::max(1, m_detectionFrequencyFps)) + lagUs);
+        m_trackColorAssigner.pruneInactive(
+            frame.timestampUs,
+            [&](const nx::sdk::Uuid& id) { return m_objectDetectionProcessor->isTrackActive(id); });
         const MetadataPacketList metadataPacketList =
             convertObjectDetectionResultToMetadataPacketList(
                 objectDetectionResult,
-                frame.timestampUs);
+                frame.timestampUs,
+                packetDurationUs,
+                &m_trackColorAssigner);
 
         pushMetadataPackets(metadataPacketList);
     }
     catch (const std::exception& e)
     {
         reportCriticalError("Metadata sending error.", e.what());
-        m_terminated = true;
+        m_terminated.store(true, std::memory_order_release);
     }
 }
 
@@ -905,16 +1513,22 @@ void DeviceAgent::parseSettings() noexcept
     m_terminatedPrevious = false;
     try
     {
+        const auto allSettings = currentSettings();
+        auto findOrEmpty = [&](const std::string& key) -> std::string {
+            const auto it = allSettings.find(key);
+            return it != allSettings.end() ? it->second : std::string{};
+        };
+
         const auto parseIntOrDefault = [&](const char* key, int defVal) {
-            const std::string val = settingValue(key);
+            const std::string val = findOrEmpty(key);
             return val.empty() ? defVal : std::stoi(val);
         };
         const auto parseFloatOrDefault = [&](const char* key, float defVal) {
-            const std::string val = settingValue(key);
+            const std::string val = findOrEmpty(key);
             return val.empty() ? defVal : std::stof(val);
         };
         const auto parseBoolOrDefault = [&](const char* key, bool defVal) {
-            const std::string val = settingValue(key);
+            const std::string val = findOrEmpty(key);
             return val.empty() ? defVal : toBool(val);
         };
 
@@ -924,6 +1538,7 @@ void DeviceAgent::parseSettings() noexcept
         const bool detectPerson = parseBoolOrDefault("detectPerson", Config::Default::kDetectPerson);
         const bool detectVehicle = parseBoolOrDefault("detectVehicle", Config::Default::kDetectVehicle);
         const bool detectAnimal = parseBoolOrDefault("detectAnimal", Config::Default::kDetectAnimal);
+        const bool detectObject = parseBoolOrDefault("detectObject", Config::Default::kDetectObject);
         const float minPersonConfidence = std::clamp(
             parseFloatOrDefault("minPersonConfidence", minDetectionConfidence * 100.0F) / 100.0F,
             0.0F, 1.0F);
@@ -932,6 +1547,9 @@ void DeviceAgent::parseSettings() noexcept
             0.0F, 1.0F);
         const float minAnimalConfidence = std::clamp(
             parseFloatOrDefault("minAnimalConfidence", minDetectionConfidence * 100.0F) / 100.0F,
+            0.0F, 1.0F);
+        const float minObjectConfidence = std::clamp(
+            parseFloatOrDefault("minObjectConfidence", minDetectionConfidence * 100.0F) / 100.0F,
             0.0F, 1.0F);
         float minObjectWidth = Config::Default::kMinObjectWidth;
         float minObjectHeight = Config::Default::kMinObjectHeight;
@@ -970,13 +1588,8 @@ void DeviceAgent::parseSettings() noexcept
             ? m_engine->threadCount()
             : Config::Default::kThreadCount;
 
-        m_detectionFrequencyFps = std::max(
+        const int detectionFrequencyFps = std::max(
             1, parseIntOrDefault("detectionFrequencyFps", Config::Default::kDetectionFrequencyFps));
-        m_nextInferenceTimestampUs = 0;
-        m_emptyDetectionStreak = 0;
-        m_previousMotionMask.clear();
-        m_lastFrameTimestampUs.reset();
-        m_telemetry.reset();
 
         const float rawMinMotion = std::clamp(
             parseFloatOrDefault("minMotionPercentage", Config::Default::kMinMotionPercentage), 0.0F, 100.0F);
@@ -1017,9 +1630,9 @@ void DeviceAgent::parseSettings() noexcept
         if (edgetpuPerformance.empty())
             edgetpuPerformance = Config::Default::kEdgeTpuPerformance;
 
-        m_engineSettingsGeneration = m_engine ? m_engine->settingsGeneration() : 0;
+        const uint64_t engineSettingsGen = m_engine ? m_engine->settingsGeneration() : 0;
 
-        m_edgeTpuDeviceInfo = (modelType != ModelType::none && accelerator == Accelerator::edgetpu)
+        std::string edgeTpuInfo = (modelType != ModelType::none && accelerator == Accelerator::edgetpu)
             ? getUsbEdgeTpuDeviceInfo()
             : std::string{};
 
@@ -1028,10 +1641,10 @@ void DeviceAgent::parseSettings() noexcept
         const auto lines = parseLinesSettings();
         const auto areas = parseAreasSettings();
 
-        m_config = std::make_shared<const Config>(Config{
+        auto newConfig = std::make_shared<const Config>(Config{
             minDetectionConfidence,
             threadCount,
-            m_detectionFrequencyFps,
+            detectionFrequencyFps,
             minMotionPercentage,
             maxMotionPercentage,
             detectOnlyInRois,
@@ -1040,15 +1653,17 @@ void DeviceAgent::parseSettings() noexcept
             accelerator,
             edgetpuPerformance,
             modelFile,
-            m_fps,
+            0.0F,
             lines,
             areas,
             detectPerson,
             detectVehicle,
             detectAnimal,
+            detectObject,
             minPersonConfidence,
             minVehicleConfidence,
             minAnimalConfidence,
+            minObjectConfidence,
             minObjectWidth,
             minObjectHeight,
             maxObjectWidth,
@@ -1058,29 +1673,38 @@ void DeviceAgent::parseSettings() noexcept
             boxSmoothingFactor,
             telemetryIntervalSec,
         });
-        m_configuredRoiBounds = computeConfiguredRoiBounds(*m_config);
+        const auto newRoiBounds = computeConfiguredRoiBounds(*newConfig);
 
-        if (m_config->modelType == ModelType::none)
+        m_terminated.store(false, std::memory_order_release);
+        m_terminatedPrevious.store(false, std::memory_order_release);
+        m_activeModelType.store(static_cast<int>(modelType), std::memory_order_release);
+        m_activeIsEdgeTpu.store(accelerator == Accelerator::edgetpu, std::memory_order_release);
+        m_activeForProcessing.store(modelType != ModelType::none, std::memory_order_release);
+
         {
-            m_objectDetectionProcessor.reset();
+            std::lock_guard<std::mutex> queueLock(m_queueMutex);
+            m_pendingConfig = std::move(newConfig);
+            m_pendingRoiBounds = newRoiBounds;
+            m_pendingEngineSettingsGen = engineSettingsGen;
+            m_pendingEdgeTpuDeviceInfo = std::move(edgeTpuInfo);
+            m_hasPendingConfig = true;
+            m_frameBuffer.clear();
+            m_pendingMotion.clear();
+            m_hasSeenMotionMetadata = false;
+            m_latestMotionTimestampUs = 0;
+            m_newestFrameTimestampUs = 0;
+            m_loggedMotionLag = false;
+            m_queueConfiguredRoiBounds = newRoiBounds;
         }
-        else if (!m_objectDetectionProcessor)
-        {
-            m_objectDetectionProcessor = std::make_unique<ObjectDetectionProcessor>(
-                m_engine->pluginHomeDir(), logUtils, m_config);
-        }
-        else
-        {
-            m_objectDetectionProcessor->setConfig(m_config);
-        }
+        m_queueCv.notify_one();
     }
     catch (const std::exception& e)
     {
         reportCriticalError(
             "Error loading plugin.",
             "Error loading plugin: "s + e.what());
-        m_terminated = true;
-        m_config = nullptr;
+        m_terminated.store(true, std::memory_order_release);
+        m_activeForProcessing.store(false, std::memory_order_release);
     }
 }
 

@@ -74,9 +74,16 @@ PersonTracker::PersonTracker(
     setConfig(config);
 }
 
-void PersonTracker::setConfig(const std::shared_ptr<const Config> config, bool /*updateFpsOnly*/)
+void PersonTracker::setConfig(const std::shared_ptr<const Config> config, bool updateFpsOnly)
 {
     m_config = config;
+    if (updateFpsOnly && m_tracker)
+    {
+        TrackerParams params = m_tracker->params();
+        params.forget_delay = config->minFrameCountIntervalBetweenTracks();
+        m_tracker->setParams(params);
+        return;
+    }
     m_tracker = createPersonTrackerByMatching(config->minFrameCountIntervalBetweenTracks());
 }
 
@@ -205,7 +212,9 @@ std::shared_ptr<ITrackerByMatching> PersonTracker::createPersonTrackerByMatching
 {
     TrackerParams params;
 
-    params.aff_thr_fast = 0.45F;
+    params.aff_thr_fast = 0.52F;
+    params.motion_affinity_w = 0.6F;
+    params.predict = 6;
     params.drop_forgotten_tracks = false; //< To detect just finished tracks
     params.forget_delay = forgetDelay;
     params.max_num_objects_in_track = 0; //< Unlimited

@@ -236,7 +236,8 @@ private:
                       const std::set<size_t>& ids);
     void AppendToTrack(size_t track_id,
                        const TrackedObject& detection,
-                       const Mat& descriptor_fast);
+                       const Mat& descriptor_fast,
+                       float match_conf = 1.0f);
 
     bool EraseTrackIfBBoxIsOutOfFrame(size_t track_id);
     bool EraseTrackIfItWasLostTooManyFramesAgo(size_t track_id);
@@ -362,7 +363,7 @@ Rect TrackerByMatching::PredictRect(size_t id, size_t k, size_t s) const {
         d = d / delim;
     }
 
-    s += 1;
+    s = std::min<size_t>(s + 1, 3);
 
     Point c = Center(track.back().rect);
     return Rect(static_cast<int>(c.x - width / 2 + d.x * s),
@@ -447,23 +448,80 @@ void TrackerByMatching::process(const Mat& frame,
     auto active_tracks = active_track_ids_;
 
     if (!active_tracks.empty() && !detections.empty()) {
-        std::set<size_t> unmatched_tracks, unmatched_detections;
-        std::set<std::tuple<size_t, size_t, float>> matches;
+        std::set<size_t> live_tracks;
+        std::set<size_t> lost_tracks;
+        for (size_t id : active_tracks) {
+            if (tracks_.at(id).lost == 0)
+                live_tracks.insert(id);
+            else
+                lost_tracks.insert(id);
+        }
 
-        SolveAssignmentProblem(active_tracks, detections, descriptors_fast,
-                               unmatched_tracks, unmatched_detections, matches);
+        std::set<size_t> unmatched_detections;
+        for (size_t i = 0; i < detections.size(); ++i)
+            unmatched_detections.insert(i);
 
-        for (const auto& match : matches) {
-            size_t track_id = std::get<0>(match);
-            size_t det_id = std::get<1>(match);
-            float conf = std::get<2>(match);
+        std::set<size_t> unmatched_tracks;
 
-            if (conf > params_.aff_thr_fast) {
-                AppendToTrack(track_id, detections[det_id], descriptors_fast[det_id]);
-                unmatched_detections.erase(det_id);
-            } else {
-                unmatched_tracks.insert(track_id);
+        // Stage 1: prioritize live (currently visible) tracks.
+        if (!live_tracks.empty()) {
+            std::set<size_t> stage1_unmatched_tracks;
+            std::set<size_t> stage1_unmatched_dets;
+            std::set<std::tuple<size_t, size_t, float>> matches1;
+
+            SolveAssignmentProblem(live_tracks, detections, descriptors_fast,
+                                   stage1_unmatched_tracks, stage1_unmatched_dets, matches1);
+
+            for (const auto& match : matches1) {
+                size_t track_id = std::get<0>(match);
+                size_t det_id = std::get<1>(match);
+                float conf = std::get<2>(match);
+
+                if (conf > params_.aff_thr_fast) {
+                    AppendToTrack(track_id, detections[det_id], descriptors_fast[det_id], conf);
+                    unmatched_detections.erase(det_id);
+                } else {
+                    unmatched_tracks.insert(track_id);
+                }
             }
+            unmatched_tracks.insert(stage1_unmatched_tracks.begin(), stage1_unmatched_tracks.end());
+        }
+
+        // Stage 2: match remaining detections against recently-lost tracks.
+        if (!lost_tracks.empty() && !unmatched_detections.empty()) {
+            std::vector<size_t> rem_det_indices(unmatched_detections.begin(), unmatched_detections.end());
+            TrackedObjects rem_detections;
+            std::vector<Mat> rem_descriptors;
+            rem_descriptors.reserve(rem_det_indices.size());
+            for (size_t idx : rem_det_indices) {
+                rem_detections.push_back(detections[idx]);
+                rem_descriptors.push_back(descriptors_fast[idx]);
+            }
+
+            std::set<size_t> stage2_unmatched_tracks;
+            std::set<size_t> stage2_unmatched_dets;
+            std::set<std::tuple<size_t, size_t, float>> matches2;
+
+            SolveAssignmentProblem(lost_tracks, rem_detections, rem_descriptors,
+                                   stage2_unmatched_tracks, stage2_unmatched_dets, matches2);
+
+            for (const auto& match : matches2) {
+                size_t track_id = std::get<0>(match);
+                size_t local_det_id = std::get<1>(match);
+                size_t det_id = rem_det_indices[local_det_id];
+                float conf = std::get<2>(match);
+
+                const float lost_thr = std::max(params_.aff_thr_fast, 0.65f);
+                if (conf > lost_thr) {
+                    AppendToTrack(track_id, detections[det_id], descriptors_fast[det_id], conf);
+                    unmatched_detections.erase(det_id);
+                } else {
+                    unmatched_tracks.insert(track_id);
+                }
+            }
+            unmatched_tracks.insert(stage2_unmatched_tracks.begin(), stage2_unmatched_tracks.end());
+        } else {
+            unmatched_tracks.insert(lost_tracks.begin(), lost_tracks.end());
         }
 
         AddNewTracks(detections, descriptors_fast, unmatched_detections);
@@ -540,6 +598,38 @@ void TrackerByMatching::ComputeFastDesciptors(
     }
 }
 
+static float RectIoU(const Rect& a, const Rect& b) {
+    const int x1 = std::max(a.x, b.x);
+    const int y1 = std::max(a.y, b.y);
+    const int x2 = std::min(a.x + a.width, b.x + b.width);
+    const int y2 = std::min(a.y + a.height, b.y + b.height);
+    if (x2 <= x1 || y2 <= y1)
+        return 0.0f;
+    const float inter = static_cast<float>(x2 - x1) * static_cast<float>(y2 - y1);
+    const float areaA = static_cast<float>(std::max(0, a.width)) * static_cast<float>(std::max(0, a.height));
+    const float areaB = static_cast<float>(std::max(0, b.width)) * static_cast<float>(std::max(0, b.height));
+    const float uni = areaA + areaB - inter;
+    return uni > 0.0f ? (inter / uni) : 0.0f;
+}
+
+static float ChromaSimilarity(const TrackedObject& a, const TrackedObject& b) {
+    if (!a.has_chroma || !b.has_chroma)
+        return 1.0f;
+
+    int diffSum = 0;
+    int sumA = 0;
+    int sumB = 0;
+    for (size_t k = 0; k < a.chroma_hist.size(); ++k) {
+        diffSum += std::abs(static_cast<int>(a.chroma_hist[k]) - static_cast<int>(b.chroma_hist[k]));
+        sumA += static_cast<int>(a.chroma_hist[k]);
+        sumB += static_cast<int>(b.chroma_hist[k]);
+    }
+    const int denom = sumA + sumB;
+    if (denom <= 0)
+        return 1.0f;
+    return std::max(0.0f, 1.0f - static_cast<float>(diffSum) / static_cast<float>(denom));
+}
+
 void TrackerByMatching::ComputeDissimilarityMatrix(
     const std::set<size_t>& active_tracks, const TrackedObjects& detections,
     const std::vector<Mat>& descriptors_fast, Mat& dissimilarity_matrix) {
@@ -581,9 +671,16 @@ void TrackerByMatching::ComputeDissimilarityMatrix(
                                 static_cast<float>(last_det.frame_idx),
                                 static_cast<float>(det.frame_idx));
                             if (time_aff >= eps) {
-                                const float app_aff = 1.0f - matchDist->computeWithNorms(
+                                float app_aff = 1.0f - matchDist->computeWithNorms(
                                     track.descriptor_fast, trackNorm, descriptors_fast[j], detNorms[j]);
-                                aff = shp_aff * mot_aff * app_aff * time_aff;
+                                if (last_det.has_chroma && det.has_chroma) {
+                                    app_aff = 0.65f * app_aff + 0.35f * ChromaSimilarity(last_det, det);
+                                }
+                                const float iou = RectIoU(last_det.rect, det.rect);
+                                const float spatial_aff = (iou > 0.3f)
+                                    ? std::max(mot_aff, 0.25f * mot_aff + 0.75f * iou)
+                                    : mot_aff;
+                                aff = shp_aff * spatial_aff * app_aff * time_aff;
                             }
                         }
                     }
@@ -627,7 +724,8 @@ void TrackerByMatching::AddNewTrack(const TrackedObject& detection,
 
 void TrackerByMatching::AppendToTrack(size_t track_id,
                                       const TrackedObject& detection,
-                                      const Mat& descriptor_fast) {
+                                      const Mat& descriptor_fast,
+                                      float match_conf) {
     TBM_CHECK(!isTrackForgotten(track_id));
 
     auto detection_with_id = detection;
@@ -637,7 +735,24 @@ void TrackerByMatching::AppendToTrack(size_t track_id,
     cur_track.objects.emplace_back(detection_with_id);
     cur_track.predicted_rect = detection.rect;
     cur_track.lost = 0;
-    cur_track.descriptor_fast = descriptor_fast;
+
+    if (cur_track.descriptor_fast.empty() ||
+        cur_track.descriptor_fast.size() != descriptor_fast.size() ||
+        cur_track.descriptor_fast.dtype != descriptor_fast.dtype ||
+        cur_track.descriptor_fast.channels != descriptor_fast.channels) {
+        cur_track.descriptor_fast = descriptor_fast;
+    } else if (match_conf >= 0.55f && descriptor_fast.dtype == DataType::U8) {
+        // Blend descriptor via EMA (25% new, 75% old) only on confident matches to prevent occlusion drift.
+        const int rows = cur_track.descriptor_fast.rows;
+        const int cols = cur_track.descriptor_fast.cols * cur_track.descriptor_fast.channels;
+        for (int r = 0; r < rows; ++r) {
+            uint8_t* dst = cur_track.descriptor_fast.ptr<uint8_t>(r);
+            const uint8_t* src = descriptor_fast.ptr<uint8_t>(r);
+            for (int c = 0; c < cols; ++c) {
+                dst[c] = static_cast<uint8_t>((static_cast<int>(dst[c]) * 3 + static_cast<int>(src[c]) + 2) >> 2);
+            }
+        }
+    }
     cur_track.length++;
 
     if (params_.max_num_objects_in_track > 0) {
@@ -667,7 +782,13 @@ float TrackerByMatching::AffinityFast(const Mat& descriptor1,
     if (time_aff < eps) return 0.0f;
 
     float app_aff = 1.0f - distance_fast_->compute(descriptor1, descriptor2);
-    return shp_aff * mot_aff * app_aff * time_aff;
+    if (obj1.has_chroma && obj2.has_chroma)
+        app_aff = 0.65f * app_aff + 0.35f * ChromaSimilarity(obj1, obj2);
+    const float iou = RectIoU(obj1.rect, obj2.rect);
+    const float spatial_aff = (iou > 0.3f)
+        ? std::max(mot_aff, 0.25f * mot_aff + 0.75f * iou)
+        : mot_aff;
+    return shp_aff * spatial_aff * app_aff * time_aff;
 }
 
 bool TrackerByMatching::isTrackValid(size_t id) const {

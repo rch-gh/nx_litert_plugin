@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <deque>
 #include <memory>
 #include <set>
@@ -23,6 +24,12 @@ struct TrackedObject {
     int object_id;       ///< Unique object identifier (-1 if N/A).
     int class_id;        ///< Class identifier (-1 if N/A).
     uint64_t timestamp;  ///< Timestamp in microseconds/milliseconds.
+    std::array<uint8_t, 16> chroma_hist{};
+    bool has_chroma = false;
+    uint8_t dom_r = 0;
+    uint8_t dom_g = 0;
+    uint8_t dom_b = 0;
+    bool has_dom_color = false;
 
     TrackedObject()
         : confidence(-1),

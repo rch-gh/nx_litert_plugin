@@ -386,6 +386,20 @@ nx::kit::Json Engine::deviceAgentSettingsModelJson(bool showEdgeTpuPerformance) 
                 { "minValue", 1 },
                 { "maxValue", 100 },
             },
+            Json::object {
+                { "type", "CheckBox" },
+                { "caption", "Detect Objects (Bags, Furniture, Items)" },
+                { "name", "detectObject" },
+                { "defaultValue", D::kDetectObject },
+            },
+            Json::object {
+                { "type", "SpinBox" },
+                { "caption", "Object Confidence (%)" },
+                { "name", "minObjectConfidence" },
+                { "defaultValue", (int) round((double) D::kMinDetectionConfidence * 100) },
+                { "minValue", 1 },
+                { "maxValue", 100 },
+            },
         } },
     };
 

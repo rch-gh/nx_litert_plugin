@@ -41,6 +41,8 @@ public:
     void setConfig(const std::shared_ptr<const Config> config);
     void setFps(float fps);
     bool isTerminated() const { return m_terminated; };
+    bool hasActiveTracks() const { return m_personTracker && m_personTracker->hasActiveTracks(); }
+    bool isTrackActive(const nx::sdk::Uuid& trackId) const { return m_personTracker && m_personTracker->isTrackActive(trackId); }
     void reinitializeObjectTrackerOnFrameSizeChanges(const Frame &frame);
 
 protected:

@@ -3,6 +3,7 @@
 #include "network.h"
 
 #include <algorithm>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -162,6 +163,17 @@ std::shared_ptr<SharedEdgeTpuDelegate> getOrCreateSharedEdgeTpuDelegate(const st
     tflite::Interpreter::TfLiteDelegatePtr edgetpuDelegate(
         TfLiteExternalDelegateCreate(&options),
         [](TfLiteDelegate* delegate) { TfLiteExternalDelegateDelete(delegate); });
+
+    if (!edgetpuDelegate)
+    {
+        // Coral USB Accelerator in bootloader mode (1a6e:089a) re-enumerates to 18d1:9302
+        // on first firmware upload; retry once after a short settle delay.
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        if (isUsbEdgeTpuAvailable())
+        {
+            edgetpuDelegate.reset(TfLiteExternalDelegateCreate(&options));
+        }
+    }
 
     if (!edgetpuDelegate)
         throw ModelLoadingError("Failed to create USB Coral EdgeTPU delegate (libedgetpu.so.1).");

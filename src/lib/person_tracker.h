@@ -48,6 +48,7 @@ public:
     void setConfig(const std::shared_ptr<const Config> config, bool updateFpsOnly = false);
     Result run(const Frame& frame, const DetectionList& detections);
     bool hasActiveTracks() const;
+    bool isTrackActive(const nx::sdk::Uuid& trackId) const { return m_tracks.find(trackId) != m_tracks.end(); }
     void advanceMissedFrames(size_t missedFrames);
     EventList finishAllTracks();
 

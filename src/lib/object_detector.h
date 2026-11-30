@@ -66,5 +66,6 @@ std::optional<std::string> findMatchingModelFilename(
 const std::string kPersonObjectType = "nx.base.Person";
 const std::string kVehicleObjectType = "nx.base.Vehicle";
 const std::string kAnimalObjectType = "nx.base.Animal";
+const std::string kObjectObjectType = "nx.litert.Object";
 
 } // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

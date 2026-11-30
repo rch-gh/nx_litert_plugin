@@ -2,9 +2,16 @@
 
 #pragma once
 
+#include <atomic>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #define NX_PRINT_PREFIX (this->logUtils.printPrefix)
@@ -32,8 +39,101 @@ using MetadataPacketList = std::vector<nx::sdk::Ptr<nx::sdk::analytics::IMetadat
 class DeviceAgent: public nx::sdk::analytics::ConsumingDeviceAgent
 {
 public:
+    struct TrackColorAssigner
+    {
+        struct UuidHash
+        {
+            size_t operator()(const nx::sdk::Uuid& id) const noexcept
+            {
+                size_t h = 0;
+                for (uint8_t b : id)
+                    h = (h * 1315423911ULL) ^ b;
+                return h;
+            }
+        };
+
+        struct TrackVisualInfo
+        {
+            uint64_t id = 0;
+            std::string color = "Green";
+            std::string objectTypeId;
+            Rect lastBox = {{0.0F, 0.0F}, {0.0F, 0.0F}};
+            uint8_t domR = 0;
+            uint8_t domG = 0;
+            uint8_t domB = 0;
+            bool hasDomColor = false;
+        };
+
+        struct RetiredTrackEntry
+        {
+            uint64_t id = 0;
+            int64_t retiredAtUs = 0;
+            std::string objectTypeId;
+            Rect lastBox = {{0.0F, 0.0F}, {0.0F, 0.0F}};
+        };
+
+        std::unordered_map<nx::sdk::Uuid, TrackVisualInfo, UuidHash> infoByTrack;
+        std::deque<nx::sdk::Uuid> trackOrder;
+        std::unordered_map<std::string, size_t> nextIndexByType;
+        std::unordered_set<uint64_t> activeIds;
+        std::deque<RetiredTrackEntry> retiredIds;
+
+        void reset() noexcept
+        {
+            infoByTrack.clear();
+            trackOrder.clear();
+            nextIndexByType.clear();
+            activeIds.clear();
+            retiredIds.clear();
+        }
+
+        void releaseExpiredRetired(int64_t nowUs) noexcept
+        {
+            constexpr int64_t kIdReuseCooldownUs = 180000000LL; // 3 minutes
+            while (!retiredIds.empty() && (nowUs - retiredIds.front().retiredAtUs) >= kIdReuseCooldownUs)
+            {
+                activeIds.erase(retiredIds.front().id);
+                retiredIds.pop_front();
+            }
+        }
+
+        template <typename IsActivePred>
+        void pruneInactive(int64_t nowUs, IsActivePred&& isActive) noexcept
+        {
+            releaseExpiredRetired(nowUs);
+            for (auto it = trackOrder.begin(); it != trackOrder.end(); )
+            {
+                if (!isActive(*it))
+                {
+                    if (const auto infoIt = infoByTrack.find(*it); infoIt != infoByTrack.end())
+                    {
+                        if (infoIt->second.id > 0)
+                        {
+                            retiredIds.push_back(RetiredTrackEntry{
+                                infoIt->second.id,
+                                nowUs,
+                                infoIt->second.objectTypeId,
+                                infoIt->second.lastBox,
+                            });
+                        }
+                        infoByTrack.erase(infoIt);
+                    }
+                    it = trackOrder.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+
+        TrackVisualInfo infoFor(const Detection& detection, int64_t nowUs) noexcept;
+    };
+
     DeviceAgent(Engine* engine, const nx::sdk::IDeviceInfo* deviceInfo) noexcept;
-    virtual ~DeviceAgent() noexcept override = default;
+    virtual ~DeviceAgent() noexcept override;
+
+    virtual void finalize() override;
 
 protected:
     virtual std::string manifestString() const noexcept override;
@@ -61,8 +161,13 @@ private:
     {
         int64_t framesReceived = 0;
         int64_t inferencesRun = 0;
+        int64_t inferencesMotionRoi = 0;
+        int64_t inferencesFullFrame = 0;
         int64_t totalInferenceUs = 0;
         int64_t maxInferenceUs = 0;
+        int64_t totalLagUs = 0;
+        int64_t maxLagUs = 0;
+        size_t lastQueueDepth = 0;
         int64_t skippedFpsCap = 0;
         int64_t skippedBackoff = 0;
         int64_t skippedNoMotion = 0;
@@ -74,8 +179,13 @@ private:
         {
             framesReceived = 0;
             inferencesRun = 0;
+            inferencesMotionRoi = 0;
+            inferencesFullFrame = 0;
             totalInferenceUs = 0;
             maxInferenceUs = 0;
+            totalLagUs = 0;
+            maxLagUs = 0;
+            lastQueueDepth = 0;
             skippedFpsCap = 0;
             skippedBackoff = 0;
             skippedNoMotion = 0;
@@ -85,8 +195,20 @@ private:
         }
     };
 
+    struct PendingMotionPacket
+    {
+        int64_t timestampUs = 0;
+        bool isEmpty = false;
+        float motionPct = 0.0F;
+        NormalizedCropRoi motionRoi;
+        std::vector<uint8_t> motionMask;
+    };
+
     bool needToDetectObjects(
-        const sdk::analytics::IUncompressedVideoFrame *nxFrame,
+        int64_t frameTimestampUs,
+        const PendingMotionPacket* motionPacket,
+        bool hasSeenMotionMetadata,
+        int64_t latestMotionTimestampUs,
         NormalizedCropRoi* outMotionRoi = nullptr,
         std::vector<uint8_t>* outMotionMask = nullptr,
         bool* outResetMotionHistory = nullptr,
@@ -97,25 +219,79 @@ private:
 
     void pushMetadataPackets(const MetadataPacketList& metadataPackets);
     void updateConfigOnFpsChange(const Frame &frame);
-    void processFrame(nx::sdk::Ptr<const nx::sdk::analytics::IUncompressedVideoFrame> nxFrame) noexcept;
     void parseSettings() noexcept;
     RoiLineList parseLinesSettings();
     RoiAreaList parseAreasSettings();
 
 private:
+    struct BufferedYuvFrame
+    {
+        int width = 0;
+        int height = 0;
+        int64_t timestampUs = 0;
+        int64_t frameIndex = 0;
+        int yStride = 0;
+        int uStride = 0;
+        int vStride = 0;
+        std::vector<uint8_t> yData;
+        std::vector<uint8_t> uData;
+        std::vector<uint8_t> vData;
+        std::chrono::steady_clock::time_point enqueuedAt{};
+    };
+
+    void recordMotionMetadataLocked(const sdk::analytics::IUncompressedVideoFrame* nxFrame) noexcept;
+    void bufferFrameLocked(const sdk::analytics::IUncompressedVideoFrame* nxFrame, int64_t frameIndex) noexcept;
+    std::optional<PendingMotionPacket> findMotionForFrameLocked(int64_t frameTimestampUs) noexcept;
+    bool isFrontFrameReadyLocked(std::chrono::steady_clock::time_point now) const noexcept;
+    void processBufferedFrame(
+        BufferedYuvFrame& buffered,
+        const PendingMotionPacket* motionPacket,
+        bool hasSeenMotionMetadata,
+        int64_t latestMotionTimestampUs) noexcept;
+    void applyPendingConfig(
+        const std::shared_ptr<const Config>& newConfig,
+        const std::optional<NormalizedCropRoi>& newRoiBounds,
+        uint64_t engineSettingsGen,
+        std::string edgeTpuInfo) noexcept;
+    void workerLoop() noexcept;
+    void stopWorker() noexcept;
+
     Engine* const m_engine = nullptr;
     std::mutex m_processingMutex;
+    std::mutex m_queueMutex;
+    std::condition_variable m_queueCv;
+    bool m_stopWorker = false;
+    bool m_hasPendingConfig = false;
+    std::shared_ptr<const Config> m_pendingConfig;
+    std::optional<NormalizedCropRoi> m_pendingRoiBounds;
+    uint64_t m_pendingEngineSettingsGen = 0;
+    std::string m_pendingEdgeTpuDeviceInfo;
 
     std::unique_ptr<ObjectDetectionProcessor> m_objectDetectionProcessor;
     std::unique_ptr<nx::sdk::MediaStreamStatistics> m_mediaStreamStatistics =
         std::make_unique<nx::sdk::MediaStreamStatistics>();
     std::shared_ptr<const Config> m_config;
-    bool m_terminated = false;
+    std::atomic<bool> m_terminated{false};
+    std::atomic<bool> m_activeForProcessing{false};
+    std::atomic<int> m_activeModelType{-1};
+    std::atomic<bool> m_activeIsEdgeTpu{false};
     int64_t m_frameIndex = -1;
-    bool m_terminatedPrevious = false;
+    std::atomic<bool> m_terminatedPrevious{false};
+    std::atomic<bool> m_loggedFirstFrame{false};
+    std::atomic<bool> m_loggedFirstActiveFrame{false};
+    bool m_loggedMotionLag = false;
+    bool m_hasSeenMotionMetadata = false;
+    int64_t m_latestMotionTimestampUs = 0;
+    int64_t m_newestFrameTimestampUs = 0;
+    int64_t m_nextEnqueueFrameIndex = 0;
+    std::optional<NormalizedCropRoi> m_queueConfiguredRoiBounds;
+    std::deque<BufferedYuvFrame> m_frameBuffer;
+    std::vector<BufferedYuvFrame> m_recycledFrameBuffers;
+    std::deque<PendingMotionPacket> m_pendingMotion;
     float m_fps = 30.0F;
     int m_detectionFrequencyFps = 5;
     int64_t m_nextInferenceTimestampUs = 0;
+    int64_t m_lastInferenceTimestampUs = 0;
     int m_emptyDetectionStreak = 0;
     std::vector<uint8_t> m_currentMotionMask;
     std::vector<uint8_t> m_previousMotionMask;
@@ -126,6 +302,8 @@ private:
     uint64_t m_engineSettingsGeneration = 0;
     std::string m_edgeTpuDeviceInfo;
     TelemetryStats m_telemetry;
+    TrackColorAssigner m_trackColorAssigner;
+    std::thread m_workerThread;
 };
 
 } // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

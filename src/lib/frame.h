@@ -43,6 +43,37 @@ struct Frame
     NormalizedCropRoi motionRoi;
 
 public:
+    Frame(
+        int width,
+        int height,
+        int64_t timestampUs,
+        int64_t index,
+        const uint8_t* yData,
+        int yStride,
+        const uint8_t* uData,
+        int uStride,
+        const uint8_t* vData,
+        int vStride):
+        width(width),
+        height(height),
+        timestampUs(timestampUs),
+        index(index),
+        mat(
+            /*rows*/ height,
+            /*cols*/ width,
+            /*dtype*/ tbm::DataType::U8,
+            /*channels*/ 1,
+            /*ext_data*/ (void*) yData,
+            /*ext_step*/ (size_t) yStride),
+        yData(yData),
+        yStride(yStride),
+        uData(uData),
+        uStride(uStride),
+        vData(vData),
+        vStride(vStride)
+    {
+    }
+
     Frame(const nx::sdk::analytics::IUncompressedVideoFrame* frame, int64_t index):
         width(frame->width()),
         height(frame->height()),

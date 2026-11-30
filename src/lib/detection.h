@@ -41,10 +41,17 @@ inline const CocoClassInfo* findCocoClassInfo(int classId)
         { 17, "nx.base.Animal", "Horse" },
         { 18, "nx.base.Animal", "Sheep" },
         { 19, "nx.base.Animal", "Cow" },
-        { 20, "nx.base.Animal", "Elephant" },
-        { 21, "nx.base.Animal", "Bear" },
-        { 22, "nx.base.Animal", "Zebra" },
-        { 23, "nx.base.Animal", "Giraffe" },
+        // Common distinct carried / movable objects
+        { 24, "nx.litert.Object", "Backpack" },
+        { 25, "nx.litert.Object", "Umbrella" },
+        { 26, "nx.litert.Object", "Handbag" },
+        { 28, "nx.litert.Object", "Suitcase" },
+        { 39, "nx.litert.Object", "Bottle" },
+        { 56, "nx.litert.Object", "Chair" },
+        { 57, "nx.litert.Object", "Couch" },
+        { 58, "nx.litert.Object", "Potted Plant" },
+        { 60, "nx.litert.Object", "Dining Table" },
+        { 73, "nx.litert.Object", "Book" },
     };
     for (const auto& entry : kSupportedClasses)
     {
@@ -65,6 +72,10 @@ struct Detection
     std::string subType;
     bool isStationary = false;
     float bestShotScore = 0.0F;
+    uint8_t domR = 0;
+    uint8_t domG = 0;
+    uint8_t domB = 0;
+    bool hasDominantColor = false;
 };
 
 using DetectionConstPtr = std::shared_ptr<const Detection>;

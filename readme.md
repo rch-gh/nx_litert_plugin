@@ -20,18 +20,20 @@ This is an open-source analytics plugin for Nx Meta / Network Optix VMS demonstr
   - **Accelerators** (selectable in plugin configuration):
     - `cpu` (default): LiteRT CPU execution (built-in XNNPACK/RUY enabled by default, no delegate)
     - `edgetpu` (optional): USB Coral EdgeTPU via `TfLiteExternalDelegate` (`libedgetpu.so.1`), exposed in the UI only when a USB EdgeTPU device is detected at runtime
-  - **Per-camera FPS limiter, motion gating & stream resilience**:
+  - **Per-camera FPS limiter, motion-synchronized buffering & async pipeline**:
     - Configurable `Max Inference FPS` (`detectionFrequencyFps`, default `5` fps) evenly interleaves frames via timestamp pacing when lower than the stream FPS.
     - `minMotionPercentage` (default `1%`) / `maxMotionPercentage` (default `80%`) evaluate active cells in Nx motion metadata to skip inference on minor noise, no-motion frames, unchanged consecutive motion areas, or scene-wide motion (e.g. rain/snow), with optional `detectOnlyInRois` gating.
-    - Handles dropped frames and stream discontinuities (backwards timestamp jumps or prolonged outages) by advancing lost-track age or flushing stale tracks and resetting pacing/motion state.
-  - **Shared global inference scheduler**: Coordinates bounded CPU worker slots across all cameras (`max(1, cores / threadCount)`) and serializes USB Coral EdgeTPU `Invoke()` calls in fair FIFO order.
-  - **Tracking, smoothing, stationary classification & Best Shots**:
+    - Non-blocking per-camera worker thread: `pushUncompressedVideoFrame()` and `settingsReceived()` return immediately without blocking Nx Server's stream/motion or UI threads; buffered YUV420 frames drain in chronological order once `IMotionMetadataPacket` timestamps catch up (with bounded `1.5s` / `60`-frame lag caps and `durationUs` spanning lag + inference interval).
+    - Handles dropped frames and stream discontinuities (backwards timestamp jumps or prolonged outages) by advancing lost-track age or flushing stale tracks and resetting pacing/motion state, and updates `forget_delay` in place when stream FPS changes without dropping active tracks.
+  - **Shared global inference scheduler**: Coordinates bounded CPU worker slots across all cameras (`max(1, cores / threadCount)`) and serializes USB Coral EdgeTPU `Invoke()` calls in fair FIFO order after CPU preprocessing completes.
+  - **Bounding boxes, tracking, stationary classification & Best Shots**:
+    - Dominant object color (`nx.sys.color` in `#RRGGBB`, sampled from the inner 60% of each box via a 64-bin weighted YUV420->RGB histogram and EMA-smoothed per track, with a cycling palette fallback) and sequential reusable `"ID"` attributes (freed on track eviction, always picking the lowest unused ID `>= 1`).
     - Configurable EMA bounding-box smoothing (`boxSmoothingPct`, default `40%`).
-    - Stationary vs. moving classification (`Movement`: `"Moving"` / `"Stationary"` attribute, optional `ignoreStationaryObjects` suppression, and `Stopped / Abandoned Object` events after `stationaryDurationSec`).
+    - Stationary vs. moving classification (`Movement`: `"Moving"` / `"Stationary"` attribute, optional `ignoreStationaryObjects` suppression, periodic idle-track refresh so stopped objects retain their boxes/tracks, and `Stopped / Abandoned Object` events after `stationaryDurationSec`).
     - Y-plane sharpness, size, margin, and confidence-weighted Best-Shot selection.
-  - **Runtime telemetry & error logging**: Logs active accelerator (`CPU/XNNPACK` or `EdgeTPU` with USB device path and performance level), avg/max inference latency, effective inference FPS, and frame-skip ratios every `telemetryIntervalSec` (default `60s`), and logs critical errors via `NX_PRINT` in addition to Nx diagnostic events.
+  - **Runtime telemetry & error logging**: Logs active accelerator (`CPU/XNNPACK` or `EdgeTPU` with USB device path and performance level), total / `motionRoi` / `fullFrame` inference counts, avg/max inference latency, effective inference FPS, frame-skip ratios, queue depth, and buffering lag every `telemetryIntervalSec` (default `60s`), and logs critical errors via `NX_PRINT` in addition to Nx diagnostic events.
 - **libyuv + YUV420**: Requests `needUncompressedVideoFrames_yuv420` directly from Nx Server, downscales in I420 space (`libyuv::I420Scale` with `kFilterBox`), and converts directly to RGB24 (`libyuv::I420ToRAW`), completely eliminating OpenCV and full-frame BGR conversions.
-- **Pure C++ Tracking-by-Matching (`src/tbm/`)**: Derived from OpenCV's `tbm` tracker, using `libyuv::ScalePlane` (`kFilterLinear`) on the Y (luma) plane for fast descriptors, normalized cross-correlation, and Kuhn-Munkres assignment without OpenCV or a separate ReID network.
+- **Pure C++ Tracking-by-Matching (`src/tbm/`)**: Derived from OpenCV's `tbm` tracker, using `libyuv::ScalePlane` (`kFilterLinear`) on the Y plane combined with a 16-bin U/V chroma histogram, IoU-weighted spatial affinity, EMA-blended appearance templates, two-stage association (live tracks first, then lost tracks), and Kuhn-Munkres assignment without OpenCV or a separate ReID network.
 - **Removed `src/app`**: The standalone OpenCV HighGUI/VideoIO test application has been removed.
 
 ## Camera Configuration & UI

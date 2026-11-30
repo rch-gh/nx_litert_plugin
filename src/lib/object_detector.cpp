@@ -85,6 +85,8 @@ bool isClassEnabledAndConfident(const CocoClassInfo* info, float confidence, con
         return config.detectVehicle && confidence >= config.minVehicleConfidence;
     if (typeId == "nx.base.Animal")
         return config.detectAnimal && confidence >= config.minAnimalConfidence;
+    if (typeId == "nx.litert.Object")
+        return config.detectObject && confidence >= config.minObjectConfidence;
     return false;
 }
 
@@ -819,41 +821,19 @@ DetectionList ObjectDetector::runImpl(const Frame& frame, bool* outBackpressureS
     using namespace std::chrono;
     const auto startTime = high_resolution_clock::now();
 
-    const bool sharedEdgeTpu = (m_config->accelerator == Accelerator::edgetpu);
-    InferenceScheduler::ScopedSlot edgeTpuSlot;
-    if (sharedEdgeTpu)
-    {
-        edgeTpuSlot = InferenceScheduler::instance().acquire(
-            m_config->accelerator, m_config->threadCount);
-        if (!edgeTpuSlot)
-        {
-            if (outBackpressureSkipped)
-                *outBackpressureSkipped = true;
-            return {};
-        }
-    }
-
     auto interp = m_pipeline->checkout();
     preprocessFrame(frame, interp.get());
 
-    if (sharedEdgeTpu)
+    auto slot = InferenceScheduler::instance().acquire(
+        m_config->accelerator, m_config->threadCount);
+    if (!slot)
     {
-        if (interp->Invoke() != kTfLiteOk)
-            throw InferenceError("LiteRT Invoke() failed.");
+        if (outBackpressureSkipped)
+            *outBackpressureSkipped = true;
+        return {};
     }
-    else
-    {
-        auto cpuSlot = InferenceScheduler::instance().acquire(
-            m_config->accelerator, m_config->threadCount);
-        if (!cpuSlot)
-        {
-            if (outBackpressureSkipped)
-                *outBackpressureSkipped = true;
-            return {};
-        }
-        if (interp->Invoke() != kTfLiteOk)
-            throw InferenceError("LiteRT Invoke() failed.");
-    }
+    if (interp->Invoke() != kTfLiteOk)
+        throw InferenceError("LiteRT Invoke() failed.");
 
     DetectionList result;
     switch (m_config->modelType)

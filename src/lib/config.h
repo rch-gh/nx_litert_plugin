@@ -45,6 +45,7 @@ struct Config
         static constexpr bool kDetectPerson = true;
         static constexpr bool kDetectVehicle = true;
         static constexpr bool kDetectAnimal = true;
+        static constexpr bool kDetectObject = true;
         static constexpr float kMinObjectWidth = 0.01F;
         static constexpr float kMinObjectHeight = 0.01F;
         static constexpr float kMaxObjectWidth = 1.0F;
@@ -72,9 +73,11 @@ struct Config
     bool detectPerson = Default::kDetectPerson;
     bool detectVehicle = Default::kDetectVehicle;
     bool detectAnimal = Default::kDetectAnimal;
+    bool detectObject = Default::kDetectObject;
     float minPersonConfidence = Default::kMinDetectionConfidence;
     float minVehicleConfidence = Default::kMinDetectionConfidence;
     float minAnimalConfidence = Default::kMinDetectionConfidence;
+    float minObjectConfidence = Default::kMinDetectionConfidence;
     float minObjectWidth = Default::kMinObjectWidth;
     float minObjectHeight = Default::kMinObjectHeight;
     float maxObjectWidth = Default::kMaxObjectWidth;
@@ -98,6 +101,8 @@ struct Config
             minConf = std::min(minConf, minVehicleConfidence);
         if (detectAnimal)
             minConf = std::min(minConf, minAnimalConfidence);
+        if (detectObject)
+            minConf = std::min(minConf, minObjectConfidence);
         return minConf;
     }
 };
