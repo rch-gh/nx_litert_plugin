@@ -81,7 +81,6 @@ TrackedObjects convertDetectionsToTrackedObjects(
     const DetectionList& detections)
 {
     TrackedObjects result;
-    result.reserve(detections.size());
 
     for (const std::shared_ptr<Detection>& detection: detections)
     {

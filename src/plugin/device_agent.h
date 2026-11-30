@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <chrono>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -41,6 +43,9 @@ protected:
     virtual void doSetNeededMetadataTypes(
         nx::sdk::Result<void>* outValue,
         const nx::sdk::analytics::IMetadataTypes* neededMetadataTypes) override;
+    virtual void doGetSettingsOnActiveSettingChange(
+        nx::sdk::Result<const nx::sdk::IActiveSettingChangedResponse*>* outResult,
+        const nx::sdk::IActiveSettingChangedAction* activeSettingChangedAction) override;
 
 private:
     enum class SkipReason
@@ -63,9 +68,9 @@ private:
         int64_t skippedNoMotion = 0;
         int64_t skippedIdenticalMask = 0;
         int64_t skippedBackpressure = 0;
-        int64_t lastReportTimestampUs = 0;
+        std::chrono::steady_clock::time_point lastReportTime{};
 
-        void reset(int64_t timestampUs = 0) noexcept
+        void reset(std::chrono::steady_clock::time_point now = {}) noexcept
         {
             framesReceived = 0;
             inferencesRun = 0;
@@ -76,7 +81,7 @@ private:
             skippedNoMotion = 0;
             skippedIdenticalMask = 0;
             skippedBackpressure = 0;
-            lastReportTimestampUs = timestampUs;
+            lastReportTime = now;
         }
     };
 
@@ -87,7 +92,7 @@ private:
         bool* outResetMotionHistory = nullptr,
         SkipReason* outSkipReason = nullptr) const noexcept;
 
-    void reportTelemetryIfDue(int64_t timestampUs) noexcept;
+    void reportTelemetryIfDue() noexcept;
     void reportCriticalError(const std::string& caption, const std::string& description) noexcept;
 
     void pushMetadataPackets(const MetadataPacketList& metadataPackets);
@@ -99,6 +104,7 @@ private:
 
 private:
     Engine* const m_engine = nullptr;
+    std::mutex m_processingMutex;
 
     std::unique_ptr<ObjectDetectionProcessor> m_objectDetectionProcessor;
     std::unique_ptr<nx::sdk::MediaStreamStatistics> m_mediaStreamStatistics =
@@ -117,6 +123,7 @@ private:
     std::optional<int64_t> m_lastFrameTimestampUs;
     int64_t m_fpsChangeTimestampUs = 0;
     uint64_t m_cameraPhaseHash = 0;
+    uint64_t m_engineSettingsGeneration = 0;
     std::string m_edgeTpuDeviceInfo;
     TelemetryStats m_telemetry;
 };

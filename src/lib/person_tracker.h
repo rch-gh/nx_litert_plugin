@@ -64,7 +64,7 @@ private:
     std::shared_ptr<tbm::ITrackerByMatching> createPersonTrackerByMatching(int forgetDelay);
     void finishTracks();
     TrackList extractTracks() const;
-    BestShotList extractBestShots() const;
+    BestShotList extractBestShots();
 
 private:
     nx::sdk::LogUtils logUtils;

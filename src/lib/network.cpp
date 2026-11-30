@@ -28,7 +28,7 @@ using namespace nx::sdk;
 std::string getUsbEdgeTpuDeviceInfo() noexcept
 {
 #if defined(__linux__)
-    void* handle = dlopen("libedgetpu.so.1", RTLD_LAZY);
+    static void* handle = dlopen("libedgetpu.so.1", RTLD_LAZY | RTLD_NODELETE);
     if (!handle)
         return {};
 
@@ -68,7 +68,6 @@ std::string getUsbEdgeTpuDeviceInfo() noexcept
         }
     }
 
-    dlclose(handle);
     return info;
 #else
     return {};
@@ -77,7 +76,15 @@ std::string getUsbEdgeTpuDeviceInfo() noexcept
 
 bool isUsbEdgeTpuAvailable() noexcept
 {
-    return !getUsbEdgeTpuDeviceInfo().empty();
+    static bool s_detected = false;
+    if (s_detected)
+        return true;
+    if (!getUsbEdgeTpuDeviceInfo().empty())
+    {
+        s_detected = true;
+        return true;
+    }
+    return false;
 }
 
 Network::Network(

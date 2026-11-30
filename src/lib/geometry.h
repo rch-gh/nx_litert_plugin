@@ -240,7 +240,7 @@ inline bool intersects(const Rect& rect, const Polyline& polyline) noexcept
 class RoiLine
 {
 public:
-    static constexpr int kMaxCount = 10;
+    static constexpr int kMaxCount = 3;
     static constexpr int kMaxPoints = 20;
 
     Polyline value;
@@ -254,7 +254,7 @@ using namespace std::chrono_literals;
 class RoiArea
 {
 public:
-    static constexpr int kMaxCount = 10;
+    static constexpr int kMaxCount = 3;
     static constexpr int kMaxPoints = 30;
 
 public:
@@ -463,6 +463,25 @@ inline Rect convertTbmRectToRect(tbm::Rect rect, int width, int height)
     };
 }
 
+inline bool isDegeneratePoints(const std::vector<Point>& points)
+{
+    if (points.size() < 2)
+        return true;
+
+    float minX = points[0].x();
+    float maxX = points[0].x();
+    float minY = points[0].y();
+    float maxY = points[0].y();
+    for (size_t i = 1; i < points.size(); ++i)
+    {
+        minX = std::min(minX, points[i].x());
+        maxX = std::max(maxX, points[i].x());
+        minY = std::min(minY, points[i].y());
+        maxY = std::max(maxY, points[i].y());
+    }
+    return (maxX - minX) <= 1e-6F && (maxY - minY) <= 1e-6F;
+}
+
 inline RoiLinePtr convertJsonStringToRoiLinePtr(const std::string& jsonString)
 {
     std::string parsingError;
@@ -476,7 +495,7 @@ inline RoiLinePtr convertJsonStringToRoiLinePtr(const std::string& jsonString)
         const auto y = (float) pointJsonArray[1].number_value();
         result->value.emplace_back(x, y);
     }
-    if (result->value.empty())
+    if (isDegeneratePoints(result->value))
         return nullptr;
 
     result->name = json["label"].string_value();
@@ -503,7 +522,7 @@ inline RoiAreaPtr convertJsonStringToRoiAreaPtr(const std::string& jsonString)
         const auto y = (float) pointJsonArray[1].number_value();
         result->value.vertices.emplace_back(x, y);
     }
-    if (result->value.empty())
+    if (result->value.vertices.size() < 3 || isDegeneratePoints(result->value.vertices))
         return nullptr;
 
     result->name = json["label"].string_value();

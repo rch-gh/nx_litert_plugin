@@ -91,9 +91,32 @@ void Track::addDetection(
             }
         }
         detection->isStationary = m_isStationary;
+
+        const float candidateScore = detection->bestShotScore > 0.0F
+            ? detection->bestShotScore
+            : detection->confidence;
+        if (m_bestShotScore < 0.0F || candidateScore > m_bestShotScore * 1.10F)
+        {
+            m_bestShotScore = candidateScore;
+            m_bestShot = std::make_shared<BestShot>(BestShot{
+                detection->boundingBox,
+                detection->confidence,
+                detection->timestampUs,
+                m_id,
+            });
+            m_bestShotDirty = true;
+        }
     }
 
     detections.push_back(detection);
+}
+
+BestShotPtr Track::consumeBestShot()
+{
+    if (!m_bestShotDirty || !m_bestShot)
+        return nullptr;
+    m_bestShotDirty = false;
+    return m_bestShot;
 }
 
 bool Track::consumeStoppedEvent()
@@ -113,7 +136,7 @@ void Track::finish()
 {
     m_status = Status::finished;
 
-    if (detections.empty())
+    if (m_bestShot || detections.empty())
         return;
 
     DetectionPtr& bestShotDetection = detections[0];
@@ -132,6 +155,7 @@ void Track::finish()
         bestShotDetection->timestampUs,
         /*trackId*/ m_id,
     }));
+    m_bestShotDirty = true;
 }
 
 } // namespace nx::vms_server_plugins::analytics::nx_litert_plugin

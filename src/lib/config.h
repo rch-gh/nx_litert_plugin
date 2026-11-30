@@ -16,9 +16,11 @@ using namespace std::chrono_literals;
 enum class ModelType
 {
     none,
-    ssdMobiledet,
+    ssdliteMobiledet,
+    ssdMobilenetV2,
     yolov8,
-    yolo26n,
+    yolov9,
+    yolo26,
 };
 
 enum class Accelerator

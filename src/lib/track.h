@@ -25,6 +25,7 @@ public:
 
     nx::sdk::Uuid id() const;
     BestShotPtr bestShot() const;
+    BestShotPtr consumeBestShot();
     Status status() const;
     void activate();
     void finish();
@@ -46,6 +47,8 @@ private:
     Status m_status = Status::inactive;
     const int m_maxDetectionCount;
     BestShotPtr m_bestShot;
+    float m_bestShotScore = -1.0F;
+    bool m_bestShotDirty = false;
     Point m_anchorCentroid{0.0F, 0.0F};
     int64_t m_anchorTimestampUs = 0;
     bool m_hasAnchor = false;

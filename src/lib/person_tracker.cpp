@@ -162,14 +162,14 @@ PersonTracker::Result PersonTracker::runImpl(const Frame& frame, const Detection
     };
 }
 
-BestShotList PersonTracker::extractBestShots() const
+BestShotList PersonTracker::extractBestShots()
 {
     BestShotList result;
     for (const auto& pair: m_tracks)
     {
         const TrackPtr& track = pair.second;
-        if (track->bestShot())
-            result.push_back(track->bestShot());
+        if (auto bestShot = track->consumeBestShot())
+            result.push_back(std::move(bestShot));
     }
     return result;
 }
@@ -205,7 +205,7 @@ std::shared_ptr<ITrackerByMatching> PersonTracker::createPersonTrackerByMatching
 {
     TrackerParams params;
 
-    params.aff_thr_fast = 0.85F;
+    params.aff_thr_fast = 0.45F;
     params.drop_forgotten_tracks = false; //< To detect just finished tracks
     params.forget_delay = forgetDelay;
     params.max_num_objects_in_track = 0; //< Unlimited

@@ -156,25 +156,105 @@ ObjectDetector::ObjectDetector(
     init(config);
 }
 
+namespace {
+
+std::string toLowerAscii(std::string s)
+{
+    std::transform(s.begin(), s.end(), s.begin(),
+        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return s;
+}
+
+bool stemMatchesModelType(const std::string& lowerStem, ModelType modelType)
+{
+    switch (modelType)
+    {
+        case ModelType::ssdliteMobiledet:
+            return lowerStem.rfind("ssdlite_mobiledet", 0) == 0;
+        case ModelType::ssdMobilenetV2:
+            return lowerStem.rfind("ssd_mobilenet_v2", 0) == 0;
+        case ModelType::yolov8:
+            return lowerStem.rfind("yolov8", 0) == 0;
+        case ModelType::yolov9:
+            return lowerStem.rfind("yolov9", 0) == 0;
+        case ModelType::yolo26:
+            return lowerStem.rfind("yolo26", 0) == 0;
+        case ModelType::none:
+            return false;
+    }
+    return false;
+}
+
+} // namespace
+
+std::optional<std::string> findMatchingModelFilename(
+    const std::filesystem::path& modelDir,
+    ModelType modelType,
+    Accelerator accelerator)
+{
+    if (modelType == ModelType::none || modelDir.empty())
+        return std::nullopt;
+
+    std::error_code ec;
+    if (!std::filesystem::exists(modelDir, ec) || !std::filesystem::is_directory(modelDir, ec))
+        return std::nullopt;
+
+    const bool wantEdgeTpu = (accelerator == Accelerator::edgetpu);
+    std::vector<std::string> matches;
+    for (const auto& entry : std::filesystem::directory_iterator(modelDir, ec))
+    {
+        if (ec)
+            break;
+        if (!entry.is_regular_file(ec))
+            continue;
+        const std::filesystem::path p = entry.path();
+        if (toLowerAscii(p.extension().string()) != ".tflite")
+            continue;
+        const std::string lowerStem = toLowerAscii(p.stem().string());
+        if (!stemMatchesModelType(lowerStem, modelType))
+            continue;
+        const bool isEdgeTpuFile = lowerStem.size() >= 8 &&
+            lowerStem.compare(lowerStem.size() - 8, 8, "_edgetpu") == 0;
+        if (isEdgeTpuFile == wantEdgeTpu)
+            matches.push_back(p.filename().string());
+    }
+    if (matches.empty())
+        return std::nullopt;
+    std::sort(matches.begin(), matches.end());
+    return matches.front();
+}
+
 std::string ObjectDetector::modelName() const
 {
     const ModelType modelType = m_config ? m_config->modelType : Config::Default::kModelType;
     const Accelerator accel = m_config ? m_config->accelerator : Config::Default::kAccelerator;
 
+    std::string baseName;
     switch (modelType)
     {
         case ModelType::none:
             return "";
-        case ModelType::ssdMobiledet:
-            return accel == Accelerator::edgetpu
-                ? "ssdlite_mobiledet_coco_qat_postprocess_edgetpu"
-                : "ssdlite_mobiledet_coco_qat_postprocess";
+        case ModelType::ssdliteMobiledet:
+            baseName = "ssdlite_mobiledet";
+            break;
+        case ModelType::ssdMobilenetV2:
+            baseName = "ssd_mobilenet_v2";
+            break;
         case ModelType::yolov8:
-            return "yolov8n_int8";
-        case ModelType::yolo26n:
-            return "yolo26n_int8";
+            baseName = "yolov8";
+            break;
+        case ModelType::yolov9:
+            baseName = "yolov9";
+            break;
+        case ModelType::yolo26:
+            baseName = "yolo26";
+            break;
     }
-    return "ssdlite_mobiledet_coco_qat_postprocess";
+    if (baseName.empty())
+        baseName = "ssdlite_mobiledet";
+    if (accel == Accelerator::edgetpu)
+        baseName += "_edgetpu";
+    return baseName;
 }
 
 std::filesystem::path ObjectDetector::resolveModelPath() const
@@ -186,6 +266,11 @@ std::filesystem::path ObjectDetector::resolveModelPath() const
             return customPath;
         return m_modelDir / customPath;
     }
+    const ModelType modelType = m_config ? m_config->modelType : Config::Default::kModelType;
+    const Accelerator accel = m_config ? m_config->accelerator : Config::Default::kAccelerator;
+    if (const auto matched = findMatchingModelFilename(m_modelDir, modelType, accel))
+        return m_modelDir / *matched;
+
     return Network::resolveModelPath();
 }
 
@@ -661,15 +746,15 @@ DetectionList ObjectDetector::postprocessYolov8(int64_t timestampUs, const tflit
     return result;
 }
 
-DetectionList ObjectDetector::postprocessYolo26n(int64_t timestampUs, const tflite::Interpreter* interpreter) const
+DetectionList ObjectDetector::postprocessYolo26(int64_t timestampUs, const tflite::Interpreter* interpreter) const
 {
     if (interpreter->outputs().empty())
-        throw InferenceError("YOLO26n model has no output tensors.");
+        throw InferenceError("YOLO26 model has no output tensors.");
 
     const TfLiteTensor* outputTensor = interpreter->output_tensor(0);
     const TfLiteIntArray* dims = outputTensor ? outputTensor->dims : nullptr;
     if (!dims || dims->size != 3 || dims->data[1] < 0 || dims->data[2] < 6)
-        throw InferenceError("YOLO26n expected [1, N, 6] output tensor.");
+        throw InferenceError("YOLO26 expected [1, N, 6] output tensor.");
 
     const int numDetections = dims->data[1];
     const int stride = dims->data[2];
@@ -775,14 +860,16 @@ DetectionList ObjectDetector::runImpl(const Frame& frame, bool* outBackpressureS
     {
         case ModelType::none:
             break;
-        case ModelType::ssdMobiledet:
+        case ModelType::ssdliteMobiledet:
+        case ModelType::ssdMobilenetV2:
             result = postprocessSsd(frame.timestampUs, interp.get());
             break;
         case ModelType::yolov8:
+        case ModelType::yolov9:
             result = postprocessYolov8(frame.timestampUs, interp.get());
             break;
-        case ModelType::yolo26n:
-            result = postprocessYolo26n(frame.timestampUs, interp.get());
+        case ModelType::yolo26:
+            result = postprocessYolo26(frame.timestampUs, interp.get());
             break;
     }
 

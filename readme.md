@@ -9,11 +9,13 @@ This is an open-source analytics plugin for Nx Meta / Network Optix VMS demonstr
     - `nx.base.Person`
     - `nx.base.Vehicle` with `Type` attribute (`Bicycle`, `Car`, `Motorcycle`, `Airplane`, `Bus`, `Train`, `Truck`, `Boat`)
     - `nx.base.Animal` with `Type` attribute (`Bird`, `Cat`, `Dog`, `Horse`, `Sheep`, `Cow`, `Elephant`, `Bear`, `Zebra`, `Giraffe`)
-  - **Quantized model architectures** (`uint8`/`int8` only; FP32 disabled, selectable in plugin configuration):
+  - **Quantized model architectures** (`uint8`/`int8` only; FP32 disabled, selectable in plugin configuration; `_edgetpu.tflite` suffix used automatically when EdgeTPU is selected):
     - `none` (default): Disables inference and frame processing for that device
-    - `ssd_mobiledet`: SSD MobileDet COCO (`ssdlite_mobiledet_coco_qat_postprocess*.tflite`)
-    - `yolov8`: YOLOv8-ReLU6 INT8 (`yolov8n_int8.tflite`)
-    - `yolo26n`: YOLO26n INT8 (`yolo26n_int8.tflite`)
+    - `ssdlite_mobiledet`: SSDLite MobileDet (`ssdlite_mobiledet*.tflite` / `ssdlite_mobiledet*_edgetpu.tflite`)
+    - `ssd_mobilenet_v2`: SSD MobileNet v2 (`ssd_mobilenet_v2*.tflite` / `ssd_mobilenet_v2*_edgetpu.tflite`)
+    - `yolov8`: YOLOv8 INT8 (`yolov8*.tflite` / `yolov8*_edgetpu.tflite`)
+    - `yolov9`: YOLOv9 INT8 (`yolov9*.tflite` / `yolov9*_edgetpu.tflite`)
+    - `yolo26`: YOLO26 INT8 (`yolo26*.tflite` / `yolo26*_edgetpu.tflite`)
     - Optional custom quantized `.tflite` model file path (`modelFile`)
   - **Accelerators** (selectable in plugin configuration):
     - `cpu` (default): LiteRT CPU execution (built-in XNNPACK/RUY enabled by default, no delegate)
@@ -34,11 +36,16 @@ This is an open-source analytics plugin for Nx Meta / Network Optix VMS demonstr
 
 ## Camera Configuration & UI
 
+Plugin-wide settings (**System Administration → Plugins → LiteRT Object Detection**) provide:
+- **Enable Analytics Processing** (`globalEnabled`): Global master on/off switch to pause or resume inference and tracking across all cameras.
+- **Performance & Telemetry**: Shared `threadCount` (CPU cores per pipeline), `edgetpuPerformance` (`Max`/`High`/`Medium`/`Low` when Coral EdgeTPU (USB) is detected), and `telemetryIntervalSec`.
+- **Models**: Displays the resolved **Model Folder** (`homeDir`) and pairs each supported model architecture (`SSDLite MobileDet`, `SSD MobileNet v2`, `YOLOv8`, `YOLOv9`, `YOLO26`) with its matched CPU (`.tflite`) and EdgeTPU (`_edgetpu.tflite`) files on disk, plus any extra custom `.tflite` files.
+
 Per-camera settings in Nx Meta (**Camera Settings → Plugins → LiteRT Object Detection**) are organized into five sections using native Nx SDK UI controls:
 
 - **General**:
-  - **Model & Accelerator**: `modelType` (`none` [default], `ssd_mobiledet`, `yolov8`, `yolo26n`), `accelerator` (`cpu`, or `edgetpu` when a USB Coral EdgeTPU is detected), `edgetpuPerformance` (`Max`/`High`/`Medium`/`Low`), and optional custom `modelFile`.
-  - **Performance & Telemetry**: `threadCount` (CPU cores), `detectionFrequencyFps` (Max Inference FPS), and `telemetryIntervalSec`.
+  - **Model & Engine**: `modelType` (`none` [default], `ssdlite_mobiledet`, `ssd_mobilenet_v2`, `yolov8`, `yolov9`, `yolo26`) and `accelerator` (`LiteRT` [default], or `EdgeTPU` when a Coral EdgeTPU (USB) is detected).
+  - **Inference Rate**: `detectionFrequencyFps` (Max Inference FPS).
 - **Detection & Filters**:
   - **Motion Gating**: `minMotionPercentage`, `maxMotionPercentage`, and `detectOnlyInRois`.
   - **Class Toggles & Confidence**: Independent enable checkboxes and confidence thresholds for `Person`, `Vehicle`, and `Animal` (with `minDetectionConfidence` fallback).
@@ -46,8 +53,8 @@ Per-camera settings in Nx Meta (**Camera Settings → Plugins → LiteRT Object 
 - **Tracking**:
   - **Track Lifecycle & Smoothing**: `minIntervalBetweenTracks` and `boxSmoothingPct` (EMA box smoothing).
   - **Stationary Objects**: `ignoreStationaryObjects` and `stationaryDurationSec`.
-- **Line Crossing**: Dynamic `Repeater` of `LineFigure` items (`line1Polyline`–`line10Polyline`) with interactive direction selection (`allowedDirections: "any"`), labels, and camera overlay toggles.
-- **Area Monitoring**: Dynamic `Repeater` of `PolygonFigure` items (`area1Polygon`–`area10Polygon`) with per-area event toggles (`Entrance`, `Exit`, `Appearance`, `Disappearance`, `Loitering`, `Crossing`), sensitivity, and loitering duration.
+- **Line Crossing**: Dynamic `Repeater` of `LineFigure` items (`line1Polyline`–`line3Polyline`) with interactive direction selection (`allowedDirections: "any"`), labels, and camera overlay toggles.
+- **Area Monitoring**: Dynamic `Repeater` of `PolygonFigure` items (`area1Polygon`–`area3Polygon`) with per-area event toggles (`Entrance`, `Exit`, `Appearance`, `Disappearance`, `Loitering`, `Crossing`), sensitivity, and loitering duration.
 
 For general information about building and installing Plugins for Nx Server, see `readme.md` in the Nx Server Plugin SDK (called Metadata SDK before 6.1).
 

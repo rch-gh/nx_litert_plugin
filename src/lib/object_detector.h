@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -39,7 +40,7 @@ private:
     void preprocessFrame(const Frame& frame, tflite::Interpreter* interpreter);
     DetectionList postprocessSsd(int64_t timestampUs, const tflite::Interpreter* interpreter) const;
     DetectionList postprocessYolov8(int64_t timestampUs, const tflite::Interpreter* interpreter) const;
-    DetectionList postprocessYolo26n(int64_t timestampUs, const tflite::Interpreter* interpreter) const;
+    DetectionList postprocessYolo26(int64_t timestampUs, const tflite::Interpreter* interpreter) const;
 
 private:
     int m_networkInputHeight = 0;
@@ -56,6 +57,11 @@ private:
     std::vector<uint8_t> m_scaledV;
     std::vector<uint8_t> m_resizedRgb;
 };
+
+std::optional<std::string> findMatchingModelFilename(
+    const std::filesystem::path& modelDir,
+    ModelType modelType,
+    Accelerator accelerator);
 
 const std::string kPersonObjectType = "nx.base.Person";
 const std::string kVehicleObjectType = "nx.base.Vehicle";

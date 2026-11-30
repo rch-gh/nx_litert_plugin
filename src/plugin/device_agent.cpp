@@ -13,7 +13,10 @@
 #include <nx/kit/debug.h>
 #include <nx/kit/json.h>
 #include <nx/kit/utils.h>
+#include <nx/sdk/helpers/active_setting_changed_response.h>
 #include <nx/sdk/helpers/error.h>
+#include <nx/sdk/helpers/settings_response.h>
+#include <nx/sdk/helpers/string_map.h>
 #include <nx/sdk/analytics/helpers/event_metadata.h>
 #include <nx/sdk/analytics/helpers/object_metadata.h>
 #include <nx/sdk/analytics/helpers/object_metadata_packet.h>
@@ -221,38 +224,15 @@ R"json(
    "supportedTypes": [
         {
             "objectTypeId": ")json" + kPersonObjectType + R"json(",
-            "attributes": [
-                {
-                    "name": "Movement",
-                    "type": "String"
-                }
-            ]
+            "attributes": [ "Movement" ]
         },
         {
             "objectTypeId": ")json" + kVehicleObjectType + R"json(",
-            "attributes": [
-                {
-                    "name": "Type",
-                    "type": "String"
-                },
-                {
-                    "name": "Movement",
-                    "type": "String"
-                }
-            ]
+            "attributes": [ "Type", "Movement" ]
         },
         {
             "objectTypeId": ")json" + kAnimalObjectType + R"json(",
-            "attributes": [
-                {
-                    "name": "Type",
-                    "type": "String"
-                },
-                {
-                    "name": "Movement",
-                    "type": "String"
-                }
-            ]
+            "attributes": [ "Type", "Movement" ]
         },
         {
             "eventTypeId": ")json" + PersonDetected::kType + R"json("
@@ -293,6 +273,7 @@ R"json(
 
 Result<const ISettingsResponse*> DeviceAgent::settingsReceived()
 {
+    std::lock_guard<std::mutex> lock(m_processingMutex);
     try {
         parseSettings();
     } catch (std::exception const &e) {
@@ -303,7 +284,18 @@ Result<const ISettingsResponse*> DeviceAgent::settingsReceived()
 
 bool DeviceAgent::pushUncompressedVideoFrame(Ptr<const IUncompressedVideoFrame> videoFrame) noexcept
 {
-    if (!m_config)
+    std::lock_guard<std::mutex> lock(m_processingMutex);
+    if (m_frameIndex < 0 && videoFrame)
+    {
+        NX_PRINT << "First video frame received: "
+                 << videoFrame->width() << "x" << videoFrame->height()
+                 << " planes=" << videoFrame->planeCount()
+                 << " ts=" << videoFrame->timestampUs()
+                 << " modelType=" << (m_config ? static_cast<int>(m_config->modelType) : -1)
+                 << " globalEnabled=" << (m_engine && m_engine->isGlobalProcessingEnabled() ? "true" : "false");
+    }
+
+    if (!m_config || m_config->modelType == ModelType::none || !m_objectDetectionProcessor)
         return true;
 
     m_terminated = m_terminated || m_objectDetectionProcessor->isTerminated();
@@ -498,57 +490,56 @@ bool DeviceAgent::needToDetectObjects(
     }
 
     const Ptr<IList<IMetadataPacket>> metadataPacketList = nxFrame->metadataList();
-    if (!metadataPacketList)
+    if (metadataPacketList)
     {
-        if (outResetMotionHistory) *outResetMotionHistory = true;
-        setSkip(SkipReason::noMotion);
-        return false;
-    }
-
-    const int metadataPacketCount = metadataPacketList->count();
-    if (metadataPacketCount == 0)
-    {
-        if (outResetMotionHistory) *outResetMotionHistory = true;
-        setSkip(SkipReason::noMotion);
-        return false;
-    }
-
-    for (int i = 0; i < metadataPacketCount; ++i)
-    {
-        const auto metadataPacket = metadataPacketList->at(i);
-        const auto motionPacket = metadataPacket->queryInterface<IMotionMetadataPacket>();
-        if (motionPacket)
+        const int metadataPacketCount = metadataPacketList->count();
+        for (int i = 0; i < metadataPacketCount; ++i)
         {
-            if (motionPacket->isEmpty())
+            const auto metadataPacket = metadataPacketList->at(i);
+            const auto motionPacket = metadataPacket->queryInterface<IMotionMetadataPacket>();
+            if (motionPacket)
             {
-                if (outResetMotionHistory) *outResetMotionHistory = true;
-                setSkip(SkipReason::noMotion);
-                return false;
-            }
-            const float motionPct = calcMotionStats(
-                motionPacket.get(), m_configuredRoiBounds, outMotionRoi, outMotionMask);
-            if (motionPct <= 0.0F ||
-                motionPct < m_config->minMotionPercentage ||
-                motionPct > m_config->maxMotionPercentage)
-            {
-                if (outResetMotionHistory) *outResetMotionHistory = true;
-                setSkip(SkipReason::noMotion);
-                return false;
-            }
-            if (outMotionMask && !m_previousMotionMask.empty() && *outMotionMask == m_previousMotionMask)
-            {
-                setSkip(SkipReason::identicalMask);
-                return false;
-            }
+                if (motionPacket->isEmpty())
+                {
+                    if (m_config->minMotionPercentage <= 0.0F)
+                    {
+                        if (outMotionRoi) *outMotionRoi = {};
+                        if (outMotionMask) outMotionMask->clear();
+                        setSkip(SkipReason::none);
+                        return true;
+                    }
+                    if (outResetMotionHistory) *outResetMotionHistory = true;
+                    setSkip(SkipReason::noMotion);
+                    return false;
+                }
+                const float motionPct = calcMotionStats(
+                    motionPacket.get(), m_configuredRoiBounds, outMotionRoi, outMotionMask);
+                if (motionPct < m_config->minMotionPercentage ||
+                    motionPct > m_config->maxMotionPercentage ||
+                    (m_config->minMotionPercentage > 0.0F && motionPct <= 0.0F))
+                {
+                    if (outResetMotionHistory) *outResetMotionHistory = true;
+                    setSkip(SkipReason::noMotion);
+                    return false;
+                }
+                if (outMotionMask && !m_previousMotionMask.empty() && *outMotionMask == m_previousMotionMask)
+                {
+                    setSkip(SkipReason::identicalMask);
+                    return false;
+                }
 
-            setSkip(SkipReason::none);
-            return true;
+                setSkip(SkipReason::none);
+                return true;
+            }
         }
     }
 
-    if (outResetMotionHistory) *outResetMotionHistory = true;
-    setSkip(SkipReason::noMotion);
-    return false;
+    // No IMotionMetadataPacket on this stream (e.g., Virtual Camera or Motion Detection disabled):
+    // run full-frame inference paced by detectionFrequencyFps.
+    if (outMotionRoi) *outMotionRoi = {};
+    if (outMotionMask) outMotionMask->clear();
+    setSkip(SkipReason::none);
+    return true;
 }
 
 void DeviceAgent::reportCriticalError(
@@ -562,23 +553,24 @@ void DeviceAgent::reportCriticalError(
         description);
 }
 
-void DeviceAgent::reportTelemetryIfDue(int64_t timestampUs) noexcept
+void DeviceAgent::reportTelemetryIfDue() noexcept
 {
-    if (!m_config || m_config->telemetryIntervalSec <= 0)
+    const int intervalSec = m_engine ? m_engine->telemetryIntervalSec()
+        : (m_config ? m_config->telemetryIntervalSec : 0);
+    if (!m_config || intervalSec <= 0)
         return;
 
-    if (m_telemetry.lastReportTimestampUs == 0)
+    const auto now = std::chrono::steady_clock::now();
+    if (m_telemetry.lastReportTime.time_since_epoch().count() == 0)
     {
-        m_telemetry.lastReportTimestampUs = timestampUs;
+        m_telemetry.lastReportTime = now;
         return;
     }
 
-    const int64_t elapsedUs = timestampUs - m_telemetry.lastReportTimestampUs;
-    const int64_t intervalUs = static_cast<int64_t>(m_config->telemetryIntervalSec) * 1000000LL;
-    if (elapsedUs < intervalUs)
+    const double elapsedSec = std::chrono::duration<double>(now - m_telemetry.lastReportTime).count();
+    if (elapsedSec < static_cast<double>(intervalSec))
         return;
 
-    const double elapsedSec = static_cast<double>(elapsedUs) / 1e6;
     const double effFps = elapsedSec > 0.0 ? (static_cast<double>(m_telemetry.inferencesRun) / elapsedSec) : 0.0;
     const double avgMs = m_telemetry.inferencesRun > 0
         ? (static_cast<double>(m_telemetry.totalInferenceUs) / static_cast<double>(m_telemetry.inferencesRun) / 1000.0)
@@ -605,7 +597,7 @@ void DeviceAgent::reportTelemetryIfDue(int64_t timestampUs) noexcept
               << ", sameMask=" << (100.0 * m_telemetry.skippedIdenticalMask / totalFrames) << "%"
               << ", backpressure=" << (100.0 * m_telemetry.skippedBackpressure / totalFrames) << "%}";
 
-    m_telemetry.reset(timestampUs);
+    m_telemetry.reset(now);
 }
 
 void DeviceAgent::updateConfigOnFpsChange(const Frame& frame)
@@ -632,9 +624,31 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
 {
     if (!nxFrame || nxFrame->width() <= 0 || nxFrame->height() <= 0 ||
         nxFrame->planeCount() < 3 || !m_objectDetectionProcessor ||
+        !m_engine || !m_engine->isGlobalProcessingEnabled() ||
         !m_config || m_config->modelType == ModelType::none)
     {
         return;
+    }
+
+    const uint64_t engineGen = m_engine->settingsGeneration();
+    if (engineGen != m_engineSettingsGeneration)
+    {
+        m_engineSettingsGeneration = engineGen;
+        Config updated(*m_config);
+        updated.threadCount = m_engine->threadCount();
+        updated.edgetpuPerformance = m_engine->edgetpuPerformance();
+        updated.telemetryIntervalSec = m_engine->telemetryIntervalSec();
+        m_config = std::make_shared<const Config>(std::move(updated));
+        try
+        {
+            m_objectDetectionProcessor->setConfig(m_config);
+        }
+        catch (const std::exception& e)
+        {
+            reportCriticalError("Error updating global settings.", e.what());
+            m_terminated = true;
+            return;
+        }
     }
 
     ++m_frameIndex;
@@ -670,7 +684,6 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
             m_emptyDetectionStreak = 0;
             m_previousMotionMask.clear();
             m_fpsChangeTimestampUs = frame.timestampUs;
-            m_telemetry.reset(frame.timestampUs);
             m_mediaStreamStatistics = std::make_unique<nx::sdk::MediaStreamStatistics>();
 
             try
@@ -763,6 +776,11 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
         }
         else
         {
+            if (m_telemetry.inferencesRun == 0)
+            {
+                NX_PRINT << "First inference ran: detections="
+                         << objectDetectionResult.detections.size();
+            }
             const int64_t inferUs = duration_cast<microseconds>(
                 high_resolution_clock::now() - inferStart).count();
             ++m_telemetry.inferencesRun;
@@ -783,7 +801,7 @@ void DeviceAgent::processFrame(Ptr<const IUncompressedVideoFrame> nxFrame) noexc
         }
     }
 
-    reportTelemetryIfDue(frame.timestampUs);
+    reportTelemetryIfDue();
 
     try
     {
@@ -806,11 +824,14 @@ RoiLineList DeviceAgent::parseLinesSettings()
     using namespace settings::roi_line;
 
     RoiLineList result;
+    const auto allSettings = currentSettings();
 
     for (int i = 1; i <= RoiLine::kMaxCount; ++i)
     {
-        const std::string jsonString = settingValue(polyline::name(i));
-        const auto roiLine = convertJsonStringToRoiLinePtr(jsonString);
+        const auto it = allSettings.find(polyline::name(i));
+        if (it == allSettings.end() || it->second.empty())
+            continue;
+        const auto roiLine = convertJsonStringToRoiLinePtr(it->second);
         if (roiLine)
         {
             roiLine->index = i;
@@ -825,42 +846,52 @@ RoiAreaList DeviceAgent::parseAreasSettings()
     using namespace settings::roi_area;
 
     RoiAreaList result;
+    const auto allSettings = currentSettings();
+    auto findOrEmpty = [&](const std::string& key) -> std::string {
+        const auto it = allSettings.find(key);
+        return it != allSettings.end() ? it->second : std::string{};
+    };
 
     for (int i = 1; i <= RoiArea::kMaxCount; ++i)
     {
-        const std::string jsonString = settingValue(polygon::name(i));
+        const std::string jsonString = findOrEmpty(polygon::name(i));
+        if (jsonString.empty())
+            continue;
         const auto roiArea = convertJsonStringToRoiAreaPtr(jsonString);
         if (roiArea)
         {
             roiArea->index = i;
 
-            const std::string detectionsEnabled = settingValue(
+            const std::string detectionsEnabled = findOrEmpty(
                 settingPrefix(i) + "DetectionsEnabled");
 
             roiArea->entranceDetectionEnabled =
-                detectionsEnabled.find(entrance_detection_enabled::name(i)) != std::string::npos;
+                detectionsEnabled.find("EntranceDetectionEnabled") != std::string::npos;
 
             roiArea->exitDetectionEnabled =
-                detectionsEnabled.find(exit_detection_enabled::name(i)) != std::string::npos;
+                detectionsEnabled.find("ExitDetectionEnabled") != std::string::npos;
 
             roiArea->appearanceDetectionEnabled =
-                detectionsEnabled.find(appearance_detection_enabled::name(i)) != std::string::npos;
+                detectionsEnabled.find("AppearanceDetectionEnabled") != std::string::npos;
 
             roiArea->disappearanceDetectionEnabled =
-                detectionsEnabled.find(disappearance_detection_enabled::name(i)) !=
-                std::string::npos;
+                detectionsEnabled.find("DisappearanceDetectionEnabled") != std::string::npos;
 
             roiArea->loiteringDetectionEnabled =
-                detectionsEnabled.find(loitering_detection_enabled::name(i)) != std::string::npos;
+                detectionsEnabled.find("LoiteringDetectionEnabled") != std::string::npos;
 
             roiArea->crossingEnabled =
-                detectionsEnabled.find(crossing_enabled::name(i)) != std::string::npos;
+                detectionsEnabled.find("CrossingEnabled") != std::string::npos;
 
-            roiArea->detectionSensitivity = std::stof(settingValue(
-                detection_sensitivity::name(i))) / 100.0F;
+            const std::string sensStr = findOrEmpty(detection_sensitivity::name(i));
+            roiArea->detectionSensitivity = sensStr.empty()
+                ? detection_sensitivity::kDefault
+                : std::clamp(std::stof(sensStr) / 100.0F, 0.01F, 1.0F);
 
-            roiArea->loiteringDetectionDuration = seconds(std::stoi(settingValue(
-                loitering_detection_duration::name(i))));
+            const std::string loitStr = findOrEmpty(loitering_detection_duration::name(i));
+            roiArea->loiteringDetectionDuration = loitStr.empty()
+                ? loitering_detection_duration::kDefault
+                : seconds(std::max(1, std::stoi(loitStr)));
 
             result.push_back(roiArea);
         }
@@ -870,8 +901,8 @@ RoiAreaList DeviceAgent::parseAreasSettings()
 
 void DeviceAgent::parseSettings() noexcept
 {
-    if (m_terminated)
-        return;
+    m_terminated = false;
+    m_terminatedPrevious = false;
     try
     {
         const auto parseIntOrDefault = [&](const char* key, int defVal) {
@@ -932,35 +963,44 @@ void DeviceAgent::parseSettings() noexcept
         const float boxSmoothingFactor = std::clamp(
             parseFloatOrDefault("boxSmoothingPct", Config::Default::kBoxSmoothingFactor * 100.0F) / 100.0F,
             0.0F, 0.90F);
-        const int telemetryIntervalSec = std::clamp(
-            parseIntOrDefault("telemetryIntervalSec", Config::Default::kTelemetryIntervalSec), 0, 86400);
+        const int telemetryIntervalSec = m_engine
+            ? m_engine->telemetryIntervalSec()
+            : Config::Default::kTelemetryIntervalSec;
+        const int threadCount = m_engine
+            ? m_engine->threadCount()
+            : Config::Default::kThreadCount;
 
-        const int threadCount = std::max(0, std::stoi(settingValue("threadCount")));
-
-        m_detectionFrequencyFps = std::max(1, std::stoi(settingValue("detectionFrequencyFps")));
+        m_detectionFrequencyFps = std::max(
+            1, parseIntOrDefault("detectionFrequencyFps", Config::Default::kDetectionFrequencyFps));
         m_nextInferenceTimestampUs = 0;
         m_emptyDetectionStreak = 0;
         m_previousMotionMask.clear();
         m_lastFrameTimestampUs.reset();
         m_telemetry.reset();
 
-        const float rawMinMotion = std::clamp(std::stof(settingValue("minMotionPercentage")), 0.0F, 100.0F);
-        const float rawMaxMotion = std::clamp(std::stof(settingValue("maxMotionPercentage")), 0.0F, 100.0F);
+        const float rawMinMotion = std::clamp(
+            parseFloatOrDefault("minMotionPercentage", Config::Default::kMinMotionPercentage), 0.0F, 100.0F);
+        const float rawMaxMotion = std::clamp(
+            parseFloatOrDefault("maxMotionPercentage", Config::Default::kMaxMotionPercentage), 0.0F, 100.0F);
         const float minMotionPercentage = std::min(rawMinMotion, rawMaxMotion);
         const float maxMotionPercentage = std::max(rawMinMotion, rawMaxMotion);
-        const bool detectOnlyInRois = toBool(settingValue("detectOnlyInRois"));
+        const bool detectOnlyInRois = parseBoolOrDefault("detectOnlyInRois", false);
 
-        const seconds minIntervalBetweenTracks =
-            seconds(std::stoi(settingValue("minIntervalBetweenTracks")));
+        const seconds minIntervalBetweenTracks = seconds(std::max(
+            1, parseIntOrDefault("minIntervalBetweenTracks", (int) Config::Default::kMinIntervalBetweenTracks.count())));
 
         const std::string modelTypeStr = settingValue("modelType");
         ModelType modelType = Config::Default::kModelType;
-        if (modelTypeStr == "ssd_mobiledet")
-            modelType = ModelType::ssdMobiledet;
+        if (modelTypeStr == "ssdlite_mobiledet" || modelTypeStr == "ssd_mobiledet")
+            modelType = ModelType::ssdliteMobiledet;
+        else if (modelTypeStr == "ssd_mobilenet_v2")
+            modelType = ModelType::ssdMobilenetV2;
         else if (modelTypeStr == "yolov8")
             modelType = ModelType::yolov8;
-        else if (modelTypeStr == "yolo26n")
-            modelType = ModelType::yolo26n;
+        else if (modelTypeStr == "yolov9")
+            modelType = ModelType::yolov9;
+        else if (modelTypeStr == "yolo26")
+            modelType = ModelType::yolo26;
 
         const std::string acceleratorStr = settingValue("accelerator");
         Accelerator accelerator = Config::Default::kAccelerator;
@@ -969,15 +1009,21 @@ void DeviceAgent::parseSettings() noexcept
         else
             accelerator = Accelerator::cpu;
 
-        std::string edgetpuPerformance = settingValue("edgetpuPerformance");
+        NX_PRINT << "Applying camera settings: modelType="
+                 << (modelTypeStr.empty() ? "(default)" : modelTypeStr)
+                 << ", engine=" << (accelerator == Accelerator::edgetpu ? "EdgeTPU" : "LiteRT");
+
+        std::string edgetpuPerformance = m_engine ? m_engine->edgetpuPerformance() : std::string{};
         if (edgetpuPerformance.empty())
             edgetpuPerformance = Config::Default::kEdgeTpuPerformance;
+
+        m_engineSettingsGeneration = m_engine ? m_engine->settingsGeneration() : 0;
 
         m_edgeTpuDeviceInfo = (modelType != ModelType::none && accelerator == Accelerator::edgetpu)
             ? getUsbEdgeTpuDeviceInfo()
             : std::string{};
 
-        const std::string modelFile = settingValue("modelFile");
+        const std::string modelFile;
 
         const auto lines = parseLinesSettings();
         const auto areas = parseAreasSettings();
@@ -1014,7 +1060,11 @@ void DeviceAgent::parseSettings() noexcept
         });
         m_configuredRoiBounds = computeConfiguredRoiBounds(*m_config);
 
-        if (!m_objectDetectionProcessor)
+        if (m_config->modelType == ModelType::none)
+        {
+            m_objectDetectionProcessor.reset();
+        }
+        else if (!m_objectDetectionProcessor)
         {
             m_objectDetectionProcessor = std::make_unique<ObjectDetectionProcessor>(
                 m_engine->pluginHomeDir(), logUtils, m_config);
@@ -1037,6 +1087,41 @@ void DeviceAgent::parseSettings() noexcept
 void DeviceAgent::doSetNeededMetadataTypes(
     Result<void>* /*outResult*/, const IMetadataTypes* /*neededMetadataTypes*/)
 {
+}
+
+void DeviceAgent::doGetSettingsOnActiveSettingChange(
+    Result<const IActiveSettingChangedResponse*>* outResult,
+    const IActiveSettingChangedAction* activeSettingChangedAction)
+{
+    if (!outResult || !activeSettingChangedAction)
+        return;
+
+    const char* name = activeSettingChangedAction->activeSettingName();
+    if (!name || std::string_view(name) != "accelerator")
+        return;
+
+    const auto values = activeSettingChangedAction->settingsValues();
+    const char* accelVal = values ? values->value("accelerator") : nullptr;
+    const bool showEdgeTpuPerf = accelVal && std::string_view(accelVal) == "edgetpu";
+
+    auto settingsResponse = makePtr<SettingsResponse>();
+    settingsResponse->setModel(m_engine->deviceAgentSettingsModelString(showEdgeTpuPerf));
+    if (values)
+    {
+        auto copiedValues = makePtr<StringMap>();
+        for (int i = 0; i < values->count(); ++i)
+        {
+            const char* k = values->key(i);
+            const char* v = values->value(i);
+            if (k && v)
+                copiedValues->setItem(k, v);
+        }
+        settingsResponse->setValues(copiedValues);
+    }
+
+    auto activeResponse = makePtr<ActiveSettingChangedResponse>();
+    activeResponse->setSettingsResponse(settingsResponse);
+    *outResult = activeResponse.releasePtr();
 }
 
 } // namespace nx::vms_server_plugins::analytics::nx_litert_plugin
