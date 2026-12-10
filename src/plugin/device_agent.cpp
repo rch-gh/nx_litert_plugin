@@ -4,6 +4,7 @@
 
 #include <bit>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
 #include <optional>
 #include <string>
@@ -67,9 +68,13 @@ Ptr<ObjectMetadataPacket> convertDetectionsToObjectMetadataPacket(
             IAttribute::Type::string,
             "Movement",
             detection->isStationary ? "Stationary" : "Moving"));
+        int confidencePct = static_cast<int>(
+            std::lround(std::clamp(detection->confidence, 0.0F, 1.0F) * 100.0F));
         if (colorAssigner)
         {
             const auto visual = colorAssigner->infoFor(*detection, timestampUs);
+            if (visual.confidencePct >= 0)
+                confidencePct = visual.confidencePct;
             if (visual.id > 0)
             {
                 objectMetadata->addAttribute(makePtr<Attribute>(
@@ -82,6 +87,10 @@ Ptr<ObjectMetadataPacket> convertDetectionsToObjectMetadataPacket(
                 "nx.sys.color",
                 visual.color));
         }
+        objectMetadata->addAttribute(makePtr<Attribute>(
+            IAttribute::Type::string,
+            "Confidence",
+            std::to_string(confidencePct) + "%"));
 
         objectMetadataPacket->addItem(objectMetadata);
     }
@@ -267,6 +276,8 @@ DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner
     TrackVisualInfo info;
     info.objectTypeId = detection.objectTypeId;
     info.lastBox = detection.boundingBox;
+    info.confidencePct = static_cast<int>(
+        std::lround(std::clamp(detection.confidence, 0.0F, 1.0F) * 100.0F));
     if (detection.hasDominantColor)
     {
         info.domR = detection.domR;
@@ -304,7 +315,8 @@ DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner
         for (auto rIt = retiredIds.begin(); rIt != retiredIds.end(); ++rIt)
         {
             if ((nowUs - rIt->retiredAtUs) <= kSpatialReacquireWindowUs &&
-                rIt->objectTypeId == detection.objectTypeId)
+                rIt->objectTypeId == detection.objectTypeId &&
+                !activeIds.count(rIt->id))
             {
                 const float iou = normalizedBoxIoU(rIt->lastBox, detection.boundingBox);
                 if (iou >= bestIou)
@@ -323,6 +335,7 @@ DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner
         if (reacquiredId > 0)
         {
             info.id = reacquiredId;
+            activeIds.insert(info.id);
         }
         else
         {
@@ -530,13 +543,33 @@ bool DeviceAgent::pushUncompressedVideoFrame(Ptr<const IUncompressedVideoFrame> 
         return true;
     }
 
+    bool enqueued = false;
     {
         std::lock_guard<std::mutex> queueLock(m_queueMutex);
         recordMotionMetadataLocked(videoFrame.get());
-        bufferFrameLocked(videoFrame.get(), m_nextEnqueueFrameIndex++);
-        m_newestFrameTimestampUs = videoFrame->timestampUs();
+        const int64_t ts = videoFrame->timestampUs();
+        const int64_t nextInferTs = m_nextInferenceTsAtomic.load(std::memory_order_acquire);
+        const bool hasRecentMotion =
+            m_latestMotionPacket &&
+            !m_latestMotionPacket->isEmpty &&
+            (ts - m_latestMotionPacket->timestampUs) <= 500000LL;
+        const bool canSkipIdleCopy =
+            !m_hasActiveTracks.load(std::memory_order_acquire) &&
+            !hasRecentMotion &&
+            nextInferTs > 0 &&
+            ts > 0 &&
+            ts >= m_lastEnqueuedTimestampUs &&
+            ts < nextInferTs;
+        if (!canSkipIdleCopy)
+        {
+            bufferFrameLocked(videoFrame.get(), m_nextEnqueueFrameIndex++);
+            m_newestFrameTimestampUs = ts;
+            m_lastEnqueuedTimestampUs = ts;
+            enqueued = true;
+        }
     }
-    m_queueCv.notify_one();
+    if (enqueued)
+        m_queueCv.notify_one();
 
     return true;
 }
@@ -584,7 +617,6 @@ std::optional<NormalizedCropRoi> computeConfiguredRoiBounds(const Config& config
 float calcMotionStats(
     const IMotionMetadataPacket* motionPacket,
     const std::optional<NormalizedCropRoi>& roiFilter,
-    NormalizedCropRoi* outRoi,
     std::vector<uint8_t>* outMask) noexcept
 {
     const int rows = motionPacket->rowCount();
@@ -606,10 +638,6 @@ float calcMotionStats(
     }
 
     int motionCells = 0;
-    int minCol = cols;
-    int minRow = rows;
-    int maxCol = -1;
-    int maxRow = -1;
 
     const uint8_t* data = motionPacket->motionData();
     const int dataSize = motionPacket->motionDataSize();
@@ -620,7 +648,7 @@ float calcMotionStats(
     if (outMask)
         outMask->assign(static_cast<size_t>(maskBytes), 0);
 
-    if (!outRoi && !roiFilter && data && dataSize >= maskBytes)
+    if (!roiFilter && data && dataSize >= maskBytes)
     {
         for (int i = 0; i < fullBytes; ++i)
         {
@@ -646,10 +674,6 @@ float calcMotionStats(
                 if (motionPacket->isMotionAt(c, r))
                 {
                     ++motionCells;
-                    minCol = std::min(minCol, c);
-                    minRow = std::min(minRow, r);
-                    maxCol = std::max(maxCol, c);
-                    maxRow = std::max(maxRow, r);
                     if (outMask)
                     {
                         const int bitIdx = rows * c + r;
@@ -660,29 +684,25 @@ float calcMotionStats(
         }
     }
 
-    if (outRoi)
-    {
-        if (motionCells > 0 && maxCol >= minCol && maxRow >= minRow)
-        {
-            // Pad by 1 grid cell on each side so partially overlapping objects are included.
-            const int padMinCol = std::max(0, minCol - 1);
-            const int padMinRow = std::max(0, minRow - 1);
-            const int padMaxCol = std::min(cols - 1, maxCol + 1);
-            const int padMaxRow = std::min(rows - 1, maxRow + 1);
-            *outRoi = {
-                static_cast<float>(padMinCol) / static_cast<float>(cols),
-                static_cast<float>(padMinRow) / static_cast<float>(rows),
-                static_cast<float>(padMaxCol + 1) / static_cast<float>(cols),
-                static_cast<float>(padMaxRow + 1) / static_cast<float>(rows),
-            };
-        }
-        else
-        {
-            *outRoi = {};
-        }
-    }
-
     return (static_cast<float>(motionCells) / static_cast<float>(totalCells)) * 100.0F;
+}
+
+bool isMotionMaskSimilar(
+    const std::vector<uint8_t>& cur,
+    const std::vector<uint8_t>& prev,
+    float minChangePct) noexcept
+{
+    if (cur.empty() || cur.size() != prev.size())
+        return false;
+
+    int diffBits = 0;
+    for (size_t i = 0; i < cur.size(); ++i)
+        diffBits += std::popcount(static_cast<uint8_t>(cur[i] ^ prev[i]));
+
+    const float totalBits = static_cast<float>(cur.size() * 8);
+    const float diffPct = (static_cast<float>(diffBits) / totalBits) * 100.0F;
+    const float thrPct = std::max(0.5F, minChangePct * 0.5F);
+    return diffPct < thrPct;
 }
 
 } // namespace
@@ -692,7 +712,6 @@ bool DeviceAgent::needToDetectObjects(
     const PendingMotionPacket* motionPacket,
     bool hasSeenMotionMetadata,
     int64_t latestMotionTimestampUs,
-    NormalizedCropRoi* outMotionRoi,
     std::vector<uint8_t>* outMotionMask,
     bool* outResetMotionHistory,
     SkipReason* outSkipReason) const noexcept
@@ -713,7 +732,6 @@ bool DeviceAgent::needToDetectObjects(
             if (m_lastInferenceTimestampUs == 0 ||
                 (frameTimestampUs - m_lastInferenceTimestampUs) >= idleRefreshIntervalUs)
             {
-                if (outMotionRoi) *outMotionRoi = {};
                 if (outMotionMask) outMotionMask->clear();
                 setSkip(SkipReason::none);
                 return true;
@@ -727,8 +745,21 @@ bool DeviceAgent::needToDetectObjects(
 
     if (m_nextInferenceTimestampUs > 0 && frameTimestampUs < m_nextInferenceTimestampUs)
     {
-        setSkip(m_emptyDetectionStreak >= 3 ? SkipReason::backoff : SkipReason::fpsCap);
-        return false;
+        // If new motion arrives while in empty-detection backoff, break out of backoff at 1x FPS.
+        const int64_t baseIntervalUs = 1000000LL / std::max(1, m_config->maxInferenceFps);
+        const bool motionBreaksBackoff =
+            m_emptyDetectionStreak >= 3 &&
+            motionPacket &&
+            !motionPacket->isEmpty &&
+            motionPacket->motionPct >= m_config->minMotionPercentage &&
+            motionPacket->motionPct <= m_config->maxMotionPercentage &&
+            (m_lastInferenceTimestampUs == 0 ||
+             (frameTimestampUs - m_lastInferenceTimestampUs) >= baseIntervalUs);
+        if (!motionBreaksBackoff)
+        {
+            setSkip(m_emptyDetectionStreak >= 3 ? SkipReason::backoff : SkipReason::fpsCap);
+            return false;
+        }
     }
 
     if (motionPacket)
@@ -737,7 +768,6 @@ bool DeviceAgent::needToDetectObjects(
         {
             if (m_config->minMotionPercentage <= 0.0F)
             {
-                if (outMotionRoi) *outMotionRoi = {};
                 if (outMotionMask) outMotionMask->clear();
                 setSkip(SkipReason::none);
                 return true;
@@ -755,13 +785,13 @@ bool DeviceAgent::needToDetectObjects(
 
         if (outMotionMask)
             *outMotionMask = motionPacket->motionMask;
-        if (outMotionMask && !m_previousMotionMask.empty() && *outMotionMask == m_previousMotionMask)
+        if (!motionPacket->isFallback &&
+            outMotionMask &&
+            isMotionMaskSimilar(*outMotionMask, m_previousMotionMask, m_config->minMotionPercentage))
         {
             return skipOrRefreshIdleTrack(SkipReason::identicalMask, false);
         }
 
-        if (outMotionRoi)
-            *outMotionRoi = motionPacket->motionRoi;
         setSkip(SkipReason::none);
         return true;
     }
@@ -778,7 +808,6 @@ bool DeviceAgent::needToDetectObjects(
 
     // No IMotionMetadataPacket on this stream (e.g., Virtual Camera, Motion Detection disabled,
     // or motion lag fallback timeout): run full-frame inference paced by detectionFrequencyFps.
-    if (outMotionRoi) *outMotionRoi = {};
     if (outMotionMask) outMotionMask->clear();
     setSkip(SkipReason::none);
     return true;
@@ -825,10 +854,10 @@ void DeviceAgent::recordMotionMetadataLocked(const IUncompressedVideoFrame* nxFr
             pending.motionPct = calcMotionStats(
                 motionPacket.get(),
                 m_queueConfiguredRoiBounds,
-                &pending.motionRoi,
                 &pending.motionMask);
         }
 
+        m_latestMotionPacket = pending;
         if (!m_pendingMotion.empty() && m_pendingMotion.back().timestampUs == motionTs)
         {
             m_pendingMotion.back() = std::move(pending);
@@ -864,7 +893,7 @@ void DeviceAgent::bufferFrameLocked(const IUncompressedVideoFrame* nxFrame, int6
     const size_t uBytes = static_cast<size_t>(uStride) * chromaH;
     const size_t vBytes = static_cast<size_t>(vStride) * chromaH;
 
-    constexpr size_t kMaxBufferedFrames = 60;
+    constexpr size_t kMaxBufferedFrames = 2;
     while (m_frameBuffer.size() >= kMaxBufferedFrames)
     {
         if (m_recycledFrameBuffers.size() < kMaxBufferedFrames)
@@ -914,7 +943,21 @@ std::optional<DeviceAgent::PendingMotionPacket> DeviceAgent::findMotionForFrameL
             best = &entry;
         }
     }
-    return best ? std::optional<PendingMotionPacket>(*best) : std::nullopt;
+    if (best)
+        return *best;
+
+    // If motion metadata lags behind video frames, reuse the latest motion packet within 300ms
+    // for noMotion/threshold gating without delaying video frames.
+    constexpr int64_t kLatestMotionFallbackUs = 300000LL;
+    if (m_latestMotionPacket &&
+        frameTimestampUs >= m_latestMotionPacket->timestampUs &&
+        (frameTimestampUs - m_latestMotionPacket->timestampUs) <= kLatestMotionFallbackUs)
+    {
+        PendingMotionPacket fallback = *m_latestMotionPacket;
+        fallback.isFallback = true;
+        return fallback;
+    }
+    return std::nullopt;
 }
 
 bool DeviceAgent::isFrontFrameReadyLocked(std::chrono::steady_clock::time_point now) const noexcept
@@ -922,9 +965,9 @@ bool DeviceAgent::isFrontFrameReadyLocked(std::chrono::steady_clock::time_point 
     if (m_frameBuffer.empty())
         return false;
 
-    constexpr int64_t kMaxMotionWaitUs = 1500000LL;        // 1.5 s max lag wait
-    constexpr int64_t kStartupNoMotionGraceUs = 500000LL; // 0.5 s grace when no motion metadata seen
-    constexpr size_t kMaxBufferedFrames = 60;
+    constexpr int64_t kMaxMotionWaitUs = 40000LL;          // 40 ms max lag wait
+    constexpr int64_t kStartupNoMotionGraceUs = 30000LL;   // 30 ms grace when no motion metadata seen
+    constexpr size_t kMaxBufferedFrames = 2;
 
     if (m_frameBuffer.size() >= kMaxBufferedFrames)
         return true;
@@ -993,13 +1036,11 @@ void DeviceAgent::reportTelemetryIfDue() noexcept
     NX_OUTPUT << "Telemetry [" << accel << "]: "
               << "frames=" << m_telemetry.framesReceived
               << ", inferences=" << m_telemetry.inferencesRun
-              << " (motionRoi=" << m_telemetry.inferencesMotionRoi
-              << ", fullFrame=" << m_telemetry.inferencesFullFrame
-              << ", " << effFps << " fps, avg=" << avgMs << " ms, max=" << maxMs << " ms)"
+              << " (" << effFps << " fps, avg=" << avgMs << " ms, max=" << maxMs << " ms)"
               << ", skip={fpsCap=" << (100.0 * m_telemetry.skippedFpsCap / totalFrames) << "%"
               << ", backoff=" << (100.0 * m_telemetry.skippedBackoff / totalFrames) << "%"
               << ", noMotion=" << (100.0 * m_telemetry.skippedNoMotion / totalFrames) << "%"
-              << ", sameMask=" << (100.0 * m_telemetry.skippedIdenticalMask / totalFrames) << "%"
+              << ", similarMask=" << (100.0 * m_telemetry.skippedIdenticalMask / totalFrames) << "%"
               << ", backpressure=" << (100.0 * m_telemetry.skippedBackpressure / totalFrames) << "%}"
               << ", queue=" << m_telemetry.lastQueueDepth
               << ", lag={avg=" << avgLagMs << " ms, max=" << maxLagMs << " ms}";
@@ -1051,6 +1092,8 @@ void DeviceAgent::applyPendingConfig(
     {
         m_detectionFrequencyFps = newConfig ? newConfig->maxInferenceFps : Config::Default::kDetectionFrequencyFps;
         m_nextInferenceTimestampUs = 0;
+        m_nextInferenceTsAtomic.store(0, std::memory_order_release);
+        m_hasActiveTracks.store(false, std::memory_order_release);
         m_lastInferenceTimestampUs = 0;
         m_emptyDetectionStreak = 0;
         m_previousMotionMask.clear();
@@ -1099,7 +1142,7 @@ void DeviceAgent::applyPendingConfig(
 
 void DeviceAgent::workerLoop() noexcept
 {
-    constexpr size_t kMaxBufferedFrames = 60;
+    constexpr size_t kMaxBufferedFrames = 2;
 
     while (true)
     {
@@ -1122,7 +1165,7 @@ void DeviceAgent::workerLoop() noexcept
                 if (m_frameBuffer.empty())
                     m_queueCv.wait(queueLock);
                 else
-                    m_queueCv.wait_for(queueLock, std::chrono::milliseconds(50));
+                    m_queueCv.wait_for(queueLock, std::chrono::milliseconds(25));
             }
 
             if (m_stopWorker)
@@ -1139,6 +1182,13 @@ void DeviceAgent::workerLoop() noexcept
             }
             else
             {
+                // Always process the newest ready frame so live-view metadata does not trail behind a stale queue.
+                while (m_frameBuffer.size() > 1)
+                {
+                    if (m_recycledFrameBuffers.size() < 2)
+                        m_recycledFrameBuffers.push_back(std::move(m_frameBuffer.front()));
+                    m_frameBuffer.pop_front();
+                }
                 buffered = std::move(m_frameBuffer.front());
                 m_frameBuffer.pop_front();
                 matchedMotion = findMotionForFrameLocked(buffered.timestampUs);
@@ -1256,6 +1306,10 @@ void DeviceAgent::processBufferedFrame(
         {
             // Stream reset or prolonged network loss: reset pacing/motion state and flush stale tracks.
             m_nextInferenceTimestampUs = 0;
+            m_nextInferenceTsAtomic.store(0, std::memory_order_release);
+            m_hasActiveTracks.store(false, std::memory_order_release);
+        m_nextInferenceTsAtomic.store(0, std::memory_order_release);
+        m_hasActiveTracks.store(false, std::memory_order_release);
             m_lastInferenceTimestampUs = 0;
             m_emptyDetectionStreak = 0;
             m_previousMotionMask.clear();
@@ -1311,7 +1365,6 @@ void DeviceAgent::processBufferedFrame(
         motionPacket,
         hasSeenMotionMetadata,
         latestMotionTimestampUs,
-        &frame.motionRoi,
         &m_currentMotionMask,
         &resetMotionHistory,
         &skipReason);
@@ -1369,26 +1422,27 @@ void DeviceAgent::processBufferedFrame(
                 high_resolution_clock::now() - inferStart).count();
             ++m_telemetry.inferencesRun;
             m_lastInferenceTimestampUs = frame.timestampUs;
-            if (!frame.motionRoi.isFullFrame())
-                ++m_telemetry.inferencesMotionRoi;
-            else
-                ++m_telemetry.inferencesFullFrame;
             m_telemetry.totalInferenceUs += inferUs;
             m_telemetry.maxInferenceUs = std::max(m_telemetry.maxInferenceUs, inferUs);
 
-            if (objectDetectionResult.detections.empty())
-                m_emptyDetectionStreak = std::min(m_emptyDetectionStreak + 1, 9);
+            if (m_config && m_config->minMotionPercentage > 0.0F && objectDetectionResult.detections.empty())
+                m_emptyDetectionStreak = std::min(m_emptyDetectionStreak + 1, 3);
             else
                 m_emptyDetectionStreak = 0;
 
             const int backoffMultiplier = 1 + (m_emptyDetectionStreak / 3);
-            const int64_t intervalUs = (1000000LL / std::max(1, m_detectionFrequencyFps)) * backoffMultiplier;
+            const int64_t baseIntervalUs = 1000000LL / std::max(1, m_detectionFrequencyFps);
+            const int64_t intervalUs = std::min<int64_t>(1000000LL, baseIntervalUs * backoffMultiplier);
             if (m_nextInferenceTimestampUs == 0 || frame.timestampUs - m_nextInferenceTimestampUs >= intervalUs)
                 m_nextInferenceTimestampUs = frame.timestampUs + intervalUs;
             else
                 m_nextInferenceTimestampUs += intervalUs;
+            m_nextInferenceTsAtomic.store(m_nextInferenceTimestampUs, std::memory_order_release);
         }
     }
+    m_hasActiveTracks.store(
+        m_objectDetectionProcessor && m_objectDetectionProcessor->hasActiveTracks(),
+        std::memory_order_release);
 
     reportTelemetryIfDue();
 
@@ -1405,9 +1459,11 @@ void DeviceAgent::processBufferedFrame(
         m_telemetry.totalLagUs += lagUs;
         m_telemetry.maxLagUs = std::max(m_telemetry.maxLagUs, lagUs);
         m_telemetry.lastQueueDepth = queueDepth;
+        const int64_t frameIntervalUs = std::max<int64_t>(
+            10000LL, static_cast<int64_t>(1000000.0F / std::max(1.0F, m_fps)));
         const int64_t packetDurationUs = std::min<int64_t>(
-            2000000LL,
-            (1000000LL / std::max(1, m_detectionFrequencyFps)) + lagUs);
+            100000LL,
+            frameIntervalUs + (frameIntervalUs / 2));
         m_trackColorAssigner.pruneInactive(
             frame.timestampUs,
             [&](const nx::sdk::Uuid& id) { return m_objectDetectionProcessor->isTrackActive(id); });
@@ -1546,7 +1602,7 @@ void DeviceAgent::parseSettings() noexcept
             parseFloatOrDefault("minVehicleConfidence", minDetectionConfidence * 100.0F) / 100.0F,
             0.0F, 1.0F);
         const float minAnimalConfidence = std::clamp(
-            parseFloatOrDefault("minAnimalConfidence", minDetectionConfidence * 100.0F) / 100.0F,
+            parseFloatOrDefault("minAnimalConfidence", Config::Default::kMinAnimalConfidence * 100.0F) / 100.0F,
             0.0F, 1.0F);
         const float minObjectConfidence = std::clamp(
             parseFloatOrDefault("minObjectConfidence", minDetectionConfidence * 100.0F) / 100.0F,
@@ -1624,7 +1680,11 @@ void DeviceAgent::parseSettings() noexcept
 
         NX_PRINT << "Applying camera settings: modelType="
                  << (modelTypeStr.empty() ? "(default)" : modelTypeStr)
-                 << ", engine=" << (accelerator == Accelerator::edgetpu ? "EdgeTPU" : "LiteRT");
+                 << ", engine=" << (accelerator == Accelerator::edgetpu ? "EdgeTPU" : "LiteRT")
+                 << ", person=" << (detectPerson ? "on" : "off") << "@" << (int) (minPersonConfidence * 100.0F) << "%"
+                 << ", vehicle=" << (detectVehicle ? "on" : "off") << "@" << (int) (minVehicleConfidence * 100.0F) << "%"
+                 << ", animal=" << (detectAnimal ? "on" : "off") << "@" << (int) (minAnimalConfidence * 100.0F) << "%"
+                 << ", object=" << (detectObject ? "on" : "off") << "@" << (int) (minObjectConfidence * 100.0F) << "%";
 
         std::string edgetpuPerformance = m_engine ? m_engine->edgetpuPerformance() : std::string{};
         if (edgetpuPerformance.empty())
@@ -1690,9 +1750,11 @@ void DeviceAgent::parseSettings() noexcept
             m_hasPendingConfig = true;
             m_frameBuffer.clear();
             m_pendingMotion.clear();
+            m_latestMotionPacket.reset();
             m_hasSeenMotionMetadata = false;
             m_latestMotionTimestampUs = 0;
             m_newestFrameTimestampUs = 0;
+            m_lastEnqueuedTimestampUs = 0;
             m_loggedMotionLag = false;
             m_queueConfiguredRoiBounds = newRoiBounds;
         }

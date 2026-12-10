@@ -73,21 +73,23 @@ float computeIoU(const Rect& a, const Rect& b)
     return unionArea > 0.0F ? (interArea / unionArea) : 0.0F;
 }
 
-bool isClassEnabledAndConfident(const CocoClassInfo* info, float confidence, const Config& config)
+constexpr float kByteTrackLowConfFloor = 0.35F;
+
+float classConfidenceThreshold(const CocoClassInfo* info, const Config& config)
 {
     if (!info)
-        return false;
+        return -1.0F;
 
     const std::string_view typeId(info->objectTypeId);
     if (typeId == "nx.base.Person")
-        return config.detectPerson && confidence >= config.minPersonConfidence;
+        return config.detectPerson ? config.minPersonConfidence : -1.0F;
     if (typeId == "nx.base.Vehicle")
-        return config.detectVehicle && confidence >= config.minVehicleConfidence;
+        return config.detectVehicle ? config.minVehicleConfidence : -1.0F;
     if (typeId == "nx.base.Animal")
-        return config.detectAnimal && confidence >= config.minAnimalConfidence;
+        return config.detectAnimal ? config.minAnimalConfidence : -1.0F;
     if (typeId == "nx.litert.Object")
-        return config.detectObject && confidence >= config.minObjectConfidence;
-    return false;
+        return config.detectObject ? config.minObjectConfidence : -1.0F;
+    return -1.0F;
 }
 
 std::shared_ptr<Detection> makeCocoDetection(
@@ -102,8 +104,10 @@ std::shared_ptr<Detection> makeCocoDetection(
     const Config& config)
 {
     const CocoClassInfo* info = findCocoClassInfo(classId);
-    if (!isClassEnabledAndConfident(info, confidence, config))
+    const float classThr = classConfidenceThreshold(info, config);
+    if (classThr < 0.0F || confidence < std::min(classThr, kByteTrackLowConfFloor))
         return {};
+    const bool isLowConf = (confidence < classThr);
 
     if (!std::isfinite(confidence) ||
         !std::isfinite(xMin) || !std::isfinite(yMin) ||
@@ -135,7 +139,7 @@ std::shared_ptr<Detection> makeCocoDetection(
         return {};
     }
 
-    return std::make_shared<Detection>(Detection{
+    auto det = std::make_shared<Detection>(Detection{
         /*boundingBox*/ Rect({xMin, yMin}, {xMax, yMax}),
         confidence,
         /*trackId*/ UuidHelper::randomUuid(),
@@ -144,6 +148,301 @@ std::shared_ptr<Detection> makeCocoDetection(
         info->objectTypeId,
         info->subType,
     });
+    det->isLowConfidence = isLowConf;
+    return det;
+}
+
+DetectionList postprocessYoloAnchorGrid(
+    int64_t timestampUs,
+    const tflite::Interpreter* interpreter,
+    int inputWidth,
+    int inputHeight,
+    const NormalizedCropRoi& activeCrop,
+    const Config& config,
+    const char* modelLabel)
+{
+    if (interpreter->outputs().empty())
+        throw InferenceError(std::string(modelLabel) + " model has no output tensors.");
+
+    const TfLiteTensor* outputTensor = interpreter->output_tensor(0);
+    const TfLiteIntArray* dims = outputTensor ? outputTensor->dims : nullptr;
+    if (!dims || dims->size != 3 || dims->data[1] <= 0 || dims->data[2] <= 0)
+        throw InferenceError(std::string(modelLabel) + " expected non-empty 3D output tensor.");
+
+    const int d1 = dims->data[1];
+    const int d2 = dims->data[2];
+    const bool channelsFirst = (d1 < d2); // [1, 84, 5376/8400] vs [1, 5376/8400, 84]
+    const int numAttrs = channelsFirst ? d1 : d2;
+    const int numBoxes = channelsFirst ? d2 : d1;
+    if (numAttrs < 5)
+        throw InferenceError(std::string(modelLabel) + " output tensor has too few attributes.");
+
+    auto at = [&](int attr, int box) -> float {
+        return readTensorFloat(outputTensor, channelsFirst ? (attr * numBoxes + box) : (box * numAttrs + attr));
+    };
+
+    bool isNormalized = true;
+    for (int i = 0; i < std::min(numBoxes, 32); ++i)
+    {
+        if (at(2, i) > 2.0F || at(3, i) > 2.0F)
+        {
+            isNormalized = false;
+            break;
+        }
+    }
+    const float invW = isNormalized ? 1.0F : (1.0F / static_cast<float>(inputWidth));
+    const float invH = isNormalized ? 1.0F : (1.0F / static_cast<float>(inputHeight));
+
+    struct Candidate
+    {
+        int classId;
+        Rect box;
+        float score;
+    };
+    static constexpr int kSupportedCocoClassIds[] = {
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+    };
+
+    const int numClasses = numAttrs - 4;
+    std::vector<int> enabledClasses;
+    enabledClasses.reserve(sizeof(kSupportedCocoClassIds) / sizeof(kSupportedCocoClassIds[0]));
+    for (int c : kSupportedCocoClassIds)
+    {
+        if (c >= numClasses)
+            break;
+        if (classConfidenceThreshold(findCocoClassInfo(c), config) >= 0.0F)
+            enabledClasses.push_back(c);
+    }
+    if (enabledClasses.empty())
+        return {};
+
+    std::vector<Candidate> candidates;
+    candidates.reserve(64);
+    const TfLiteType outType = outputTensor->type;
+    const float minAnyConf = std::min(config.minEnabledConfidence(), kByteTrackLowConfFloor);
+    const int minRawScore = computeMinRawScore(outputTensor, minAnyConf);
+
+    if (channelsFirst && outType == kTfLiteInt8)
+    {
+        if (minRawScore >= 127)
+            return {};
+        const int8_t minRaw = static_cast<int8_t>(std::max(-128, minRawScore));
+        std::vector<int8_t> bestRaw(static_cast<size_t>(numBoxes), minRaw);
+        std::vector<int8_t> bestCls(static_cast<size_t>(numBoxes), -1);
+
+        for (int c : enabledClasses)
+        {
+            const int8_t* row = outputTensor->data.int8 + (4 + c) * numBoxes;
+            int i = 0;
+#if defined(__aarch64__)
+            const int8x16_t vCls = vdupq_n_s8(static_cast<int8_t>(c));
+            for (; i + 16 <= numBoxes; i += 16)
+            {
+                const int8x16_t vRow = vld1q_s8(row + i);
+                const int8x16_t vBest = vld1q_s8(bestRaw.data() + i);
+                const uint8x16_t mask = vcgtq_s8(vRow, vBest);
+                if (vmaxvq_u8(mask) != 0)
+                {
+                    vst1q_s8(bestRaw.data() + i, vbslq_s8(mask, vRow, vBest));
+                    const int8x16_t vOldCls = vld1q_s8(bestCls.data() + i);
+                    vst1q_s8(bestCls.data() + i, vbslq_s8(mask, vCls, vOldCls));
+                }
+            }
+#endif
+            for (; i < numBoxes; ++i)
+            {
+                if (row[i] > bestRaw[i])
+                {
+                    bestRaw[i] = row[i];
+                    bestCls[i] = static_cast<int8_t>(c);
+                }
+            }
+        }
+
+        const float scale = outputTensor->params.scale;
+        const int32_t zp = outputTensor->params.zero_point;
+        for (int i = 0; i < numBoxes; ++i)
+        {
+            if (bestCls[i] < 0)
+                continue;
+            const float cx = at(0, i) * invW;
+            const float cy = at(1, i) * invH;
+            const float w = at(2, i) * invW;
+            const float h = at(3, i) * invH;
+            candidates.push_back({
+                static_cast<int>(bestCls[i]),
+                Rect({cx - 0.5F * w, cy - 0.5F * h}, {cx + 0.5F * w, cy + 0.5F * h}),
+                (static_cast<int>(bestRaw[i]) - zp) * scale,
+            });
+        }
+    }
+    else if (channelsFirst && outType == kTfLiteUInt8)
+    {
+        if (minRawScore >= 255)
+            return {};
+        const uint8_t minRaw = static_cast<uint8_t>(std::max(0, minRawScore));
+        std::vector<uint8_t> bestRaw(static_cast<size_t>(numBoxes), minRaw);
+        std::vector<int8_t> bestCls(static_cast<size_t>(numBoxes), -1);
+
+        for (int c : enabledClasses)
+        {
+            const uint8_t* row = outputTensor->data.uint8 + (4 + c) * numBoxes;
+            int i = 0;
+#if defined(__aarch64__)
+            const int8x16_t vCls = vdupq_n_s8(static_cast<int8_t>(c));
+            for (; i + 16 <= numBoxes; i += 16)
+            {
+                const uint8x16_t vRow = vld1q_u8(row + i);
+                const uint8x16_t vBest = vld1q_u8(bestRaw.data() + i);
+                const uint8x16_t mask = vcgtq_u8(vRow, vBest);
+                if (vmaxvq_u8(mask) != 0)
+                {
+                    vst1q_u8(bestRaw.data() + i, vbslq_u8(mask, vRow, vBest));
+                    const int8x16_t vOldCls = vld1q_s8(bestCls.data() + i);
+                    vst1q_s8(bestCls.data() + i, vbslq_s8(mask, vCls, vOldCls));
+                }
+            }
+#endif
+            for (; i < numBoxes; ++i)
+            {
+                if (row[i] > bestRaw[i])
+                {
+                    bestRaw[i] = row[i];
+                    bestCls[i] = static_cast<int8_t>(c);
+                }
+            }
+        }
+
+        const float scale = outputTensor->params.scale;
+        const int32_t zp = outputTensor->params.zero_point;
+        for (int i = 0; i < numBoxes; ++i)
+        {
+            if (bestCls[i] < 0)
+                continue;
+            const float cx = at(0, i) * invW;
+            const float cy = at(1, i) * invH;
+            const float w = at(2, i) * invW;
+            const float h = at(3, i) * invH;
+            candidates.push_back({
+                static_cast<int>(bestCls[i]),
+                Rect({cx - 0.5F * w, cy - 0.5F * h}, {cx + 0.5F * w, cy + 0.5F * h}),
+                (static_cast<int>(bestRaw[i]) - zp) * scale,
+            });
+        }
+    }
+    else
+    {
+        for (int i = 0; i < numBoxes; ++i)
+        {
+            int bestClassId = -1;
+            float bestScore = minAnyConf;
+
+            if (outType == kTfLiteInt8)
+            {
+                int bestRaw = minRawScore;
+                for (int c : enabledClasses)
+                {
+                    const int idx = channelsFirst ? ((4 + c) * numBoxes + i) : (i * numAttrs + 4 + c);
+                    const int raw = outputTensor->data.int8[idx];
+                    if (raw > bestRaw)
+                    {
+                        bestRaw = raw;
+                        bestClassId = c;
+                    }
+                }
+                if (bestClassId >= 0)
+                    bestScore = (bestRaw - outputTensor->params.zero_point) * outputTensor->params.scale;
+            }
+            else if (outType == kTfLiteUInt8)
+            {
+                int bestRaw = minRawScore;
+                for (int c : enabledClasses)
+                {
+                    const int idx = channelsFirst ? ((4 + c) * numBoxes + i) : (i * numAttrs + 4 + c);
+                    const int raw = outputTensor->data.uint8[idx];
+                    if (raw > bestRaw)
+                    {
+                        bestRaw = raw;
+                        bestClassId = c;
+                    }
+                }
+                if (bestClassId >= 0)
+                    bestScore = (bestRaw - outputTensor->params.zero_point) * outputTensor->params.scale;
+            }
+            else
+            {
+                for (int c : enabledClasses)
+                {
+                    const float score = at(4 + c, i);
+                    if (score > bestScore)
+                    {
+                        bestScore = score;
+                        bestClassId = c;
+                    }
+                }
+            }
+
+            if (bestClassId < 0)
+                continue;
+
+            const float cx = at(0, i) * invW;
+            const float cy = at(1, i) * invH;
+            const float w = at(2, i) * invW;
+            const float h = at(3, i) * invH;
+            candidates.push_back({
+                bestClassId,
+                Rect({cx - 0.5F * w, cy - 0.5F * h}, {cx + 0.5F * w, cy + 0.5F * h}),
+                bestScore,
+            });
+        }
+    }
+
+    constexpr size_t kMaxYoloCandidates = 300;
+    if (candidates.size() > kMaxYoloCandidates)
+    {
+        std::partial_sort(candidates.begin(), candidates.begin() + kMaxYoloCandidates, candidates.end(),
+            [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
+        candidates.resize(kMaxYoloCandidates);
+    }
+    else
+    {
+        std::sort(candidates.begin(), candidates.end(),
+            [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
+    }
+
+    std::vector<uint8_t> suppressed(candidates.size(), 0);
+    DetectionList result;
+    result.reserve(candidates.size());
+    for (size_t i = 0; i < candidates.size(); ++i)
+    {
+        if (suppressed[i])
+            continue;
+
+        if (auto det = makeCocoDetection(
+                candidates[i].classId,
+                candidates[i].box.min_corner().x(),
+                candidates[i].box.min_corner().y(),
+                candidates[i].box.max_corner().x(),
+                candidates[i].box.max_corner().y(),
+                candidates[i].score,
+                timestampUs,
+                activeCrop,
+                config))
+        {
+            result.push_back(std::move(det));
+        }
+
+        for (size_t j = i + 1; j < candidates.size(); ++j)
+        {
+            if (!suppressed[j] &&
+                candidates[i].classId == candidates[j].classId &&
+                computeIoU(candidates[i].box, candidates[j].box) > kYoloNmsIouThreshold)
+            {
+                suppressed[j] = true;
+            }
+        }
+    }
+    return result;
 }
 
 } // namespace
@@ -180,7 +479,7 @@ bool stemMatchesModelType(const std::string& lowerStem, ModelType modelType)
         case ModelType::yolov9:
             return lowerStem.rfind("yolov9", 0) == 0;
         case ModelType::yolo26:
-            return lowerStem.rfind("yolo26", 0) == 0;
+            return lowerStem.rfind("yolo26", 0) == 0 || lowerStem.rfind("yolov26", 0) == 0;
         case ModelType::none:
             return false;
     }
@@ -358,32 +657,6 @@ void ObjectDetector::preprocessFrame(const Frame& frame, tflite::Interpreter* in
     int srcH = frame.height;
     m_activeCrop = {};
 
-    if (!frame.motionRoi.isFullFrame())
-    {
-        const int candX = (static_cast<int>(frame.motionRoi.xMin * frame.width)) & ~1;
-        const int candY = (static_cast<int>(frame.motionRoi.yMin * frame.height)) & ~1;
-        const int candX2 = std::min(frame.width, (static_cast<int>(std::ceil(frame.motionRoi.xMax * frame.width)) + 1) & ~1);
-        const int candY2 = std::min(frame.height, (static_cast<int>(std::ceil(frame.motionRoi.yMax * frame.height)) + 1) & ~1);
-        const int candW = candX2 - candX;
-        const int candH = candY2 - candY;
-
-        const float areaRatio = static_cast<float>(candW * candH)
-            / static_cast<float>(frame.width * frame.height);
-        if (candW >= 32 && candH >= 32 && areaRatio < 0.85F)
-        {
-            srcX = candX;
-            srcY = candY;
-            srcW = candW;
-            srcH = candH;
-            m_activeCrop = {
-                static_cast<float>(srcX) / static_cast<float>(frame.width),
-                static_cast<float>(srcY) / static_cast<float>(frame.height),
-                static_cast<float>(srcX + srcW) / static_cast<float>(frame.width),
-                static_cast<float>(srcY + srcH) / static_cast<float>(frame.height),
-            };
-        }
-    }
-
     const int dstW = m_networkInputWidth;
     const int dstH = m_networkInputHeight;
     const int dstChromaW = (dstW + 1) / 2;
@@ -402,9 +675,6 @@ void ObjectDetector::preprocessFrame(const Frame& frame, tflite::Interpreter* in
         m_scaledU.resize(static_cast<size_t>(dstChromaW) * dstChromaH);
         m_scaledV.resize(static_cast<size_t>(dstChromaW) * dstChromaH);
 
-        const libyuv::FilterMode filterMode =
-            (srcW < dstW * 2 && srcH < dstH * 2) ? libyuv::kFilterBilinear : libyuv::kFilterBox;
-
         libyuv::I420Scale(
             yPlane, yStride,
             uPlane, uStride,
@@ -414,7 +684,7 @@ void ObjectDetector::preprocessFrame(const Frame& frame, tflite::Interpreter* in
             m_scaledU.data(), dstChromaW,
             m_scaledV.data(), dstChromaW,
             dstW, dstH,
-            filterMode);
+            libyuv::kFilterBilinear);
 
         yPlane = m_scaledY.data();
         uPlane = m_scaledU.data();
@@ -567,7 +837,7 @@ DetectionList ObjectDetector::postprocessSsd(int64_t timestampUs, const tflite::
     const int rawCount = static_cast<int>(std::lround(readTensorFloat(countTensor, 0)));
     const int count = std::clamp(rawCount, 0, std::max(0, maxDetections));
 
-    const float minAnyConf = m_config->minEnabledConfidence();
+    const float minAnyConf = std::min(m_config->minEnabledConfidence(), kByteTrackLowConfFloor);
     DetectionList result;
     for (int i = 0; i < count; ++i)
     {
@@ -591,161 +861,14 @@ DetectionList ObjectDetector::postprocessSsd(int64_t timestampUs, const tflite::
 
 DetectionList ObjectDetector::postprocessYolov8(int64_t timestampUs, const tflite::Interpreter* interpreter) const
 {
-    if (interpreter->outputs().empty())
-        throw InferenceError("YOLOv8 model has no output tensors.");
-
-    const TfLiteTensor* outputTensor = interpreter->output_tensor(0);
-    const TfLiteIntArray* dims = outputTensor ? outputTensor->dims : nullptr;
-    if (!dims || dims->size != 3 || dims->data[1] <= 0 || dims->data[2] <= 0)
-        throw InferenceError("YOLOv8 expected non-empty 3D output tensor.");
-
-    const int d1 = dims->data[1];
-    const int d2 = dims->data[2];
-    const bool channelsFirst = (d1 < d2); // [1, 84, 5376] vs [1, 5376, 84]
-    const int numAttrs = channelsFirst ? d1 : d2;
-    const int numBoxes = channelsFirst ? d2 : d1;
-    if (numAttrs < 5)
-        throw InferenceError("YOLOv8 output tensor has too few attributes.");
-
-    auto at = [&](int attr, int box) -> float {
-        return readTensorFloat(outputTensor, channelsFirst ? (attr * numBoxes + box) : (box * numAttrs + attr));
-    };
-
-    bool isNormalized = true;
-    for (int i = 0; i < std::min(numBoxes, 32); ++i)
-    {
-        if (at(2, i) > 2.0F || at(3, i) > 2.0F)
-        {
-            isNormalized = false;
-            break;
-        }
-    }
-    const float invW = isNormalized ? 1.0F : (1.0F / static_cast<float>(m_networkInputWidth));
-    const float invH = isNormalized ? 1.0F : (1.0F / static_cast<float>(m_networkInputHeight));
-
-    struct Candidate
-    {
-        int classId;
-        Rect box;
-        float score;
-    };
-    static constexpr int kSupportedCocoClassIds[] = {
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
-    };
-
-    std::vector<Candidate> candidates;
-    candidates.reserve(64);
-    const int numClasses = numAttrs - 4;
-    const TfLiteType outType = outputTensor->type;
-    const float minAnyConf = m_config->minEnabledConfidence();
-    const int minRawScore = computeMinRawScore(outputTensor, minAnyConf);
-
-    for (int i = 0; i < numBoxes; ++i)
-    {
-        int bestClassId = -1;
-        float bestScore = minAnyConf;
-
-        if (outType == kTfLiteInt8)
-        {
-            int bestRaw = minRawScore;
-            for (int c : kSupportedCocoClassIds)
-            {
-                if (c >= numClasses)
-                    break;
-                const int idx = channelsFirst ? ((4 + c) * numBoxes + i) : (i * numAttrs + 4 + c);
-                const int raw = outputTensor->data.int8[idx];
-                if (raw > bestRaw)
-                {
-                    bestRaw = raw;
-                    bestClassId = c;
-                }
-            }
-            if (bestClassId >= 0)
-                bestScore = (bestRaw - outputTensor->params.zero_point) * outputTensor->params.scale;
-        }
-        else if (outType == kTfLiteUInt8)
-        {
-            int bestRaw = minRawScore;
-            for (int c : kSupportedCocoClassIds)
-            {
-                if (c >= numClasses)
-                    break;
-                const int idx = channelsFirst ? ((4 + c) * numBoxes + i) : (i * numAttrs + 4 + c);
-                const int raw = outputTensor->data.uint8[idx];
-                if (raw > bestRaw)
-                {
-                    bestRaw = raw;
-                    bestClassId = c;
-                }
-            }
-            if (bestClassId >= 0)
-                bestScore = (bestRaw - outputTensor->params.zero_point) * outputTensor->params.scale;
-        }
-        else
-        {
-            for (int c : kSupportedCocoClassIds)
-            {
-                if (c >= numClasses)
-                    break;
-                const float score = at(4 + c, i);
-                if (score > bestScore)
-                {
-                    bestScore = score;
-                    bestClassId = c;
-                }
-            }
-        }
-
-        if (bestClassId < 0)
-            continue;
-
-        const float cx = at(0, i) * invW;
-        const float cy = at(1, i) * invH;
-        const float w = at(2, i) * invW;
-        const float h = at(3, i) * invH;
-        candidates.push_back({
-            bestClassId,
-            Rect({cx - 0.5F * w, cy - 0.5F * h}, {cx + 0.5F * w, cy + 0.5F * h}),
-            bestScore,
-        });
-    }
-
-    std::sort(candidates.begin(), candidates.end(),
-        [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
-
-    std::vector<uint8_t> suppressed(candidates.size(), 0);
-    DetectionList result;
-    result.reserve(candidates.size());
-    for (size_t i = 0; i < candidates.size(); ++i)
-    {
-        if (suppressed[i])
-            continue;
-
-        if (auto det = makeCocoDetection(
-                candidates[i].classId,
-                candidates[i].box.min_corner().x(),
-                candidates[i].box.min_corner().y(),
-                candidates[i].box.max_corner().x(),
-                candidates[i].box.max_corner().y(),
-                candidates[i].score,
-                timestampUs,
-                m_activeCrop,
-                *m_config))
-        {
-            result.push_back(std::move(det));
-        }
-
-        for (size_t j = i + 1; j < candidates.size(); ++j)
-        {
-            if (!suppressed[j] &&
-                candidates[i].classId == candidates[j].classId &&
-                computeIoU(candidates[i].box, candidates[j].box) > kYoloNmsIouThreshold)
-            {
-                suppressed[j] = true;
-            }
-        }
-    }
-    return result;
+    return postprocessYoloAnchorGrid(
+        timestampUs,
+        interpreter,
+        m_networkInputWidth,
+        m_networkInputHeight,
+        m_activeCrop,
+        *m_config,
+        "YOLOv8");
 }
 
 DetectionList ObjectDetector::postprocessYolo26(int64_t timestampUs, const tflite::Interpreter* interpreter) const
@@ -755,17 +878,38 @@ DetectionList ObjectDetector::postprocessYolo26(int64_t timestampUs, const tflit
 
     const TfLiteTensor* outputTensor = interpreter->output_tensor(0);
     const TfLiteIntArray* dims = outputTensor ? outputTensor->dims : nullptr;
-    if (!dims || dims->size != 3 || dims->data[1] < 0 || dims->data[2] < 6)
-        throw InferenceError("YOLO26 expected [1, N, 6] output tensor.");
+    if (!dims || dims->size != 3)
+        throw InferenceError("YOLO26 expected 3D output tensor.");
 
-    const int numDetections = dims->data[1];
+    // Raw anchor-grid [1, 84, 8400] / [1, 8400, 84] export (e.g., full_integer_quant / EdgeTPU).
+    if (dims->data[1] > 6 && dims->data[2] > 6)
+    {
+        return postprocessYoloAnchorGrid(
+            timestampUs,
+            interpreter,
+            m_networkInputWidth,
+            m_networkInputHeight,
+            m_activeCrop,
+            *m_config,
+            "YOLO26");
+    }
+
+    const bool channelsFirst = (dims->data[1] == 6 && dims->data[2] > 6);
+    if (!channelsFirst && (dims->data[1] < 0 || dims->data[2] < 6))
+        throw InferenceError("YOLO26 expected [1, N, 6] or [1, 84, N] output tensor.");
+
+    const int numDetections = channelsFirst ? dims->data[2] : dims->data[1];
     const int stride = dims->data[2];
+    auto at = [&](int detIdx, int attr) -> float {
+        return readTensorFloat(
+            outputTensor,
+            channelsFirst ? (attr * numDetections + detIdx) : (detIdx * stride + attr));
+    };
 
     bool isNormalized = true;
     for (int i = 0; i < std::min(numDetections, 32); ++i)
     {
-        if (readTensorFloat(outputTensor, i * stride + 2) > 2.0F ||
-            readTensorFloat(outputTensor, i * stride + 3) > 2.0F)
+        if (at(i, 2) > 2.0F || at(i, 3) > 2.0F)
         {
             isNormalized = false;
             break;
@@ -775,29 +919,29 @@ DetectionList ObjectDetector::postprocessYolo26(int64_t timestampUs, const tflit
     const float invH = isNormalized ? 1.0F : (1.0F / static_cast<float>(m_networkInputHeight));
 
     const TfLiteType outType = outputTensor->type;
-    const float minAnyConf = m_config->minEnabledConfidence();
+    const float minAnyConf = std::min(m_config->minEnabledConfidence(), kByteTrackLowConfFloor);
     const int minRawScore = computeMinRawScore(outputTensor, minAnyConf);
 
     DetectionList result;
     for (int i = 0; i < numDetections; ++i)
     {
-        const int base = i * stride;
-        if (outType == kTfLiteInt8 && outputTensor->data.int8[base + 4] <= minRawScore)
+        const int scoreIdx = channelsFirst ? (4 * numDetections + i) : (i * stride + 4);
+        if (outType == kTfLiteInt8 && outputTensor->data.int8[scoreIdx] < minRawScore)
             continue;
-        if (outType == kTfLiteUInt8 && outputTensor->data.uint8[base + 4] <= minRawScore)
+        if (outType == kTfLiteUInt8 && outputTensor->data.uint8[scoreIdx] < minRawScore)
             continue;
 
-        const float score = readTensorFloat(outputTensor, base + 4);
-        const int classId = static_cast<int>(std::lround(readTensorFloat(outputTensor, base + 5)));
+        const float score = at(i, 4);
+        const int classId = static_cast<int>(std::lround(at(i, 5)));
         if (score < minAnyConf || !findCocoClassInfo(classId))
             continue;
 
         if (auto det = makeCocoDetection(
                 classId,
-                readTensorFloat(outputTensor, base + 0) * invW,
-                readTensorFloat(outputTensor, base + 1) * invH,
-                readTensorFloat(outputTensor, base + 2) * invW,
-                readTensorFloat(outputTensor, base + 3) * invH,
+                at(i, 0) * invW,
+                at(i, 1) * invH,
+                at(i, 2) * invW,
+                at(i, 3) * invH,
                 score,
                 timestampUs,
                 m_activeCrop,

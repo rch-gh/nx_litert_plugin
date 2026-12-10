@@ -66,7 +66,8 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
     PersonTracker::Result trackerResult;
     try
     {
-        trackerResult = m_personTracker->run(frame, detections);
+        const bool hasDetections = needToDetectObjects && !backpressureSkipped;
+        trackerResult = m_personTracker->run(frame, detections, hasDetections);
     }
     catch (const ObjectTrackingError& e)
     {

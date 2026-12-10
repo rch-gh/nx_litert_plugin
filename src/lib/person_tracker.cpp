@@ -80,10 +80,14 @@ void PersonTracker::setConfig(const std::shared_ptr<const Config> config, bool u
     if (updateFpsOnly && m_tracker)
     {
         TrackerParams params = m_tracker->params();
-        params.forget_delay = config->minFrameCountIntervalBetweenTracks();
+        params.forget_delay = static_cast<size_t>(std::clamp(config->minFrameCountIntervalBetweenTracks(), 0, 10000));
+        params.forget_delay_us = static_cast<uint64_t>(std::max<int64_t>(1, config->minIntervalBetweenTracks.count())) * 1000000ULL;
         m_tracker->setParams(params);
         return;
     }
+    m_tracks.clear();
+    m_idMapper = std::make_unique<IdMapper>();
+    m_personDetectionStartTimestampUs = std::nullopt;
     m_tracker = createPersonTrackerByMatching(config->minFrameCountIntervalBetweenTracks());
 }
 
@@ -115,11 +119,14 @@ EventList PersonTracker::finishAllTracks()
     return events;
 }
 
-PersonTracker::Result PersonTracker::run(const Frame& frame, const DetectionList& detections)
+PersonTracker::Result PersonTracker::run(
+    const Frame& frame,
+    const DetectionList& detections,
+    bool hasDetections)
 {
     try
     {
-        return runImpl(frame, detections);
+        return runImpl(frame, detections, hasDetections);
     }
     catch (const std::exception& e)
     {
@@ -130,12 +137,15 @@ PersonTracker::Result PersonTracker::run(const Frame& frame, const DetectionList
 //-------------------------------------------------------------------------------------------------
 // private
 
-PersonTracker::Result PersonTracker::runImpl(const Frame& frame, const DetectionList& detections)
+PersonTracker::Result PersonTracker::runImpl(
+    const Frame& frame,
+    const DetectionList& detections,
+    bool hasDetections)
 {
     TrackedObjects detectionsToTrack = convertDetectionsToTrackedObjects(frame, detections);
 
     // Perform tracking and extract tracked detections.
-    m_tracker->process(frame.mat, detectionsToTrack, (uint64_t) frame.timestampUs);
+    m_tracker->process(frame.mat, detectionsToTrack, (uint64_t) frame.timestampUs, hasDetections);
     const TrackedObjects trackedDetections = m_tracker->trackedDetections();
 
     DetectionInternalList detectionsInternal =
@@ -175,6 +185,8 @@ BestShotList PersonTracker::extractBestShots()
     for (const auto& pair: m_tracks)
     {
         const TrackPtr& track = pair.second;
+        if (!track || track->detections.empty())
+            continue;
         if (auto bestShot = track->consumeBestShot())
             result.push_back(std::move(bestShot));
     }
@@ -212,14 +224,24 @@ std::shared_ptr<ITrackerByMatching> PersonTracker::createPersonTrackerByMatching
 {
     TrackerParams params;
 
-    params.aff_thr_fast = 0.52F;
+    params.min_track_duration = 0;
+    params.aff_thr_fast = 0.25F;
     params.motion_affinity_w = 0.6F;
+    params.iou_weight = 0.80F;
+    params.low_conf_iou_thr = 0.40F;
+    params.iou_gate_thr = 0.10F;
+    params.min_det_conf = 0.30F;
+    params.max_coast_inferences = 1;
+    params.max_coast_duration_us = 1250000ULL;
     params.predict = 6;
     params.drop_forgotten_tracks = false; //< To detect just finished tracks
-    params.forget_delay = forgetDelay;
+    params.forget_delay = static_cast<size_t>(std::clamp(forgetDelay, 0, 10000));
+    params.forget_delay_us = m_config
+        ? static_cast<uint64_t>(std::max<int64_t>(1, m_config->minIntervalBetweenTracks.count())) * 1000000ULL
+        : 5000000ULL;
     params.max_num_objects_in_track = 0; //< Unlimited
     params.bbox_aspect_ratios_range = Vec2f(0.15F, 6.0F);
-    params.bbox_heights_range = Vec2f(15.0F, 4320.0F);
+    params.bbox_heights_range = Vec2f(2.0F, 4320.0F);
 
     std::shared_ptr<ITrackerByMatching> tracker = createTrackerByMatching(params);
 
@@ -310,7 +332,8 @@ void PersonTracker::processDetection(
     const int64_t tbmTrackId = detection->cvTrackId;
     TrackPtr track = getOrCreateTrack(m_idMapper->get(tbmTrackId));
 
-    detection->detection->bestShotScore = computeBestShotScore(frame, *detection->detection);
+    if (!detection->detection->isPredicted)
+        detection->detection->bestShotScore = computeBestShotScore(frame, *detection->detection);
 
     const float smoothingFactor = m_config ? m_config->boxSmoothingFactor : 0.0F;
     const int64_t stationaryDurationUs = m_config
@@ -348,6 +371,8 @@ EventList PersonTracker::generateEvents()
     for (const auto& pair: m_tracks)
     {
         const TrackPtr& track = pair.second;
+        if (!track || track->detections.empty())
+            continue;
 
         if (track->status() == Status::started)
         {
@@ -393,9 +418,12 @@ EventList PersonTracker::generateEvents()
     if (m_personDetectionStartTimestampUs && allTracksAreFinished)
     {
         const auto& track = m_tracks.begin()->second;
-        const auto timestampUs = track->detections[track->detections.size() - 1]->timestampUs;
-        result.push_back(std::make_shared<PeopleDetected>(
-            timestampUs, timestampUs - *m_personDetectionStartTimestampUs));
+        if (track && !track->detections.empty())
+        {
+            const auto timestampUs = track->detections.back()->timestampUs;
+            result.push_back(std::make_shared<PeopleDetected>(
+                timestampUs, timestampUs - *m_personDetectionStartTimestampUs));
+        }
 
         m_personDetectionStartTimestampUs = std::nullopt;
     }

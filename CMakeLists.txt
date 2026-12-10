@@ -131,7 +131,7 @@ target_compile_definitions(nx_sdk PRIVATE NX_PLUGIN_API=${API_EXPORT_MACRO})
 # Define tbm (Tracking-by-Matching) static library, using libyuv.
 
 set(TBM_SRC_DIR ${CMAKE_CURRENT_LIST_DIR}/src/tbm)
-file(GLOB_RECURSE TBM_SRC ${TBM_SRC_DIR}/*)
+file(GLOB_RECURSE TBM_SRC CONFIGURE_DEPENDS ${TBM_SRC_DIR}/*)
 add_library(tbm STATIC ${TBM_SRC})
 target_include_directories(tbm PUBLIC ${CMAKE_CURRENT_LIST_DIR}/src ${LIBYUV_INCLUDE_DIR})
 target_link_libraries(tbm PUBLIC ${LIBYUV_LIBRARY})
@@ -140,8 +140,8 @@ target_link_libraries(tbm PUBLIC ${LIBYUV_LIBRARY})
 # Define nx_litert_plugin shared library.
 
 set(PLUGIN_SRC_DIR ${CMAKE_CURRENT_LIST_DIR}/src)
-file(GLOB_RECURSE PLUGIN_LIB_SRC ${PLUGIN_SRC_DIR}/lib/*)
-file(GLOB_RECURSE PLUGIN_SRC ${PLUGIN_SRC_DIR}/plugin/*)
+file(GLOB_RECURSE PLUGIN_LIB_SRC CONFIGURE_DEPENDS ${PLUGIN_SRC_DIR}/lib/*)
+file(GLOB_RECURSE PLUGIN_SRC CONFIGURE_DEPENDS ${PLUGIN_SRC_DIR}/plugin/*)
 
 add_library(nx_litert_plugin SHARED
     ${PLUGIN_LIB_SRC}
@@ -163,6 +163,10 @@ target_link_libraries(nx_litert_plugin PRIVATE
     ${LIBYUV_LIBRARY}
     ${CMAKE_DL_LIBS}
 )
+
+if(UNIX)
+    target_link_options(nx_litert_plugin PRIVATE -Wl,--no-undefined)
+endif()
 
 target_compile_definitions(nx_litert_plugin
     PRIVATE NX_PLUGIN_API=${API_EXPORT_MACRO}

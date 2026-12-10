@@ -71,6 +71,8 @@ struct Detection
     std::string objectTypeId = "nx.base.Person";
     std::string subType;
     bool isStationary = false;
+    bool isLowConfidence = false;
+    bool isPredicted = false;
     float bestShotScore = 0.0F;
     uint8_t domR = 0;
     uint8_t domG = 0;

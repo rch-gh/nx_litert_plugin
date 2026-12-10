@@ -33,7 +33,8 @@ struct Config
 {
     struct Default
     {
-        static constexpr float kMinDetectionConfidence = 0.50F;
+        static constexpr float kMinDetectionConfidence = 0.55F;
+        static constexpr float kMinAnimalConfidence = 0.40F;
         static constexpr int kThreadCount = 0; //< Zero means using all logical CPU cores.
         static constexpr int kDetectionFrequencyFps = 5;
         static constexpr float kMinMotionPercentage = 1.0F;
@@ -52,7 +53,7 @@ struct Config
         static constexpr float kMaxObjectHeight = 1.0F;
         static constexpr bool kIgnoreStationaryObjects = false;
         static constexpr std::chrono::seconds kStationaryDuration = 10s;
-        static constexpr float kBoxSmoothingFactor = 0.40F;
+        static constexpr float kBoxSmoothingFactor = 0.15F;
         static constexpr int kTelemetryIntervalSec = 60;
     };
 
@@ -76,7 +77,7 @@ struct Config
     bool detectObject = Default::kDetectObject;
     float minPersonConfidence = Default::kMinDetectionConfidence;
     float minVehicleConfidence = Default::kMinDetectionConfidence;
-    float minAnimalConfidence = Default::kMinDetectionConfidence;
+    float minAnimalConfidence = Default::kMinAnimalConfidence;
     float minObjectConfidence = Default::kMinDetectionConfidence;
     float minObjectWidth = Default::kMinObjectWidth;
     float minObjectHeight = Default::kMinObjectHeight;

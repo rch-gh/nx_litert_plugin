@@ -382,7 +382,7 @@ nx::kit::Json Engine::deviceAgentSettingsModelJson(bool showEdgeTpuPerformance) 
                 { "type", "SpinBox" },
                 { "caption", "Animal Confidence (%)" },
                 { "name", "minAnimalConfidence" },
-                { "defaultValue", (int) round((double) D::kMinDetectionConfidence * 100) },
+                { "defaultValue", (int) round((double) D::kMinAnimalConfidence * 100) },
                 { "minValue", 1 },
                 { "maxValue", 100 },
             },
@@ -723,7 +723,7 @@ protected:
             { "description",
                 "This is an open-source plugin demonstrating people, vehicle, and animal detection "
                 "and tracking using LiteRT and libyuv." },
-            { "version", "1.0.0" },
+            { "version", "1.1.0" },
             { "vendor", "Open Source" },
             { "engineSettingsModel", Json::object {
                 { "type", "Settings" },

@@ -46,14 +46,14 @@ public:
         const std::shared_ptr<const Config>& config);
 
     void setConfig(const std::shared_ptr<const Config> config, bool updateFpsOnly = false);
-    Result run(const Frame& frame, const DetectionList& detections);
+    Result run(const Frame& frame, const DetectionList& detections, bool hasDetections = true);
     bool hasActiveTracks() const;
     bool isTrackActive(const nx::sdk::Uuid& trackId) const { return m_tracks.find(trackId) != m_tracks.end(); }
     void advanceMissedFrames(size_t missedFrames);
     EventList finishAllTracks();
 
 private:
-    Result runImpl(const Frame& frame, const DetectionList& detections);
+    Result runImpl(const Frame& frame, const DetectionList& detections, bool hasDetections);
     std::shared_ptr<Track> getOrCreateTrack(const nx::sdk::Uuid& trackId);
     void copyDetectionsHistoryToTrack(const Frame& frame, int64_t cvTrackId, Track* track) const;
     void processDetection(const Frame& frame, const std::shared_ptr<DetectionInternal>& detection);

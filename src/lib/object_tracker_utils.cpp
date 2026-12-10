@@ -56,6 +56,8 @@ DetectionInternalPtr convertTrackedObjectToDetection(
     detection->domG = trackedDetection.dom_g;
     detection->domB = trackedDetection.dom_b;
     detection->hasDominantColor = trackedDetection.has_dom_color;
+    detection->isLowConfidence = trackedDetection.is_low_conf;
+    detection->isPredicted = trackedDetection.is_predicted;
     return std::make_shared<DetectionInternal>(DetectionInternal{
         detection,
         /*cvTrackId*/ trackedDetection.object_id,
@@ -85,6 +87,7 @@ TrackedObjects convertDetectionsToTrackedObjects(
     const DetectionList& detections)
 {
     TrackedObjects result;
+    result.reserve(detections.size());
 
     for (const std::shared_ptr<Detection>& detection: detections)
     {
@@ -96,8 +99,10 @@ TrackedObjects convertDetectionsToTrackedObjects(
             /*frame_idx*/ (int) frame.index,
             /*object_id*/ -1, //< Placeholder, to be filled in PersonTracker::process().
             /*class_id*/ detection->classId);
+        obj.is_low_conf = detection->isLowConfidence;
 
-        if (frame.uData && frame.vData && frame.uStride > 0 && frame.vStride > 0 &&
+        if (!detection->isLowConfidence &&
+            frame.uData && frame.vData && frame.uStride > 0 && frame.vStride > 0 &&
             tbmRect.width > 1 && tbmRect.height > 1)
         {
             const int cw = (frame.width + 1) / 2;
@@ -106,8 +111,8 @@ TrackedObjects convertDetectionsToTrackedObjects(
             const int uy1 = std::clamp(tbmRect.y / 2, 0, ch - 1);
             const int ux2 = std::clamp((tbmRect.x + tbmRect.width + 1) / 2, ux1 + 1, cw);
             const int uy2 = std::clamp((tbmRect.y + tbmRect.height + 1) / 2, uy1 + 1, ch);
-            const int stepX = std::max(1, (ux2 - ux1) / 16);
-            const int stepY = std::max(1, (uy2 - uy1) / 16);
+            const int stepX = std::max(1, (ux2 - ux1) / 8);
+            const int stepY = std::max(1, (uy2 - uy1) / 8);
 
             uint32_t bins[16] = {};
             uint32_t samples = 0;
@@ -137,8 +142,8 @@ TrackedObjects convertDetectionsToTrackedObjects(
                 const int cy1 = std::clamp(tbmRect.y + padY, 0, frame.height - 1);
                 const int cx2 = std::clamp(tbmRect.x + tbmRect.width - padX, cx1 + 1, frame.width);
                 const int cy2 = std::clamp(tbmRect.y + tbmRect.height - padY, cy1 + 1, frame.height);
-                const int cStepX = std::max(1, (cx2 - cx1) / 16);
-                const int cStepY = std::max(1, (cy2 - cy1) / 16);
+                const int cStepX = std::max(1, (cx2 - cx1) / 8);
+                const int cStepY = std::max(1, (cy2 - cy1) / 8);
 
                 uint64_t binScore[64] = {};
                 uint64_t binSumR[64] = {};
@@ -230,6 +235,7 @@ TrackedObjects convertDetectionsToTrackedObjects(
 DetectionList extractDetectionList(const DetectionInternalList& detectionsInternal)
 {
     DetectionList result;
+    result.reserve(detectionsInternal.size());
     for (const std::shared_ptr<DetectionInternal>& detection: detectionsInternal)
         result.push_back(detection->detection);
     return result;

@@ -47,6 +47,14 @@ void Track::addDetection(
         else if (m_status == Status::started)
             m_status = Status::active;
 
+        if (detection->isPredicted)
+        {
+            detection->isStationary = m_isStationary;
+            return;
+        }
+
+        const Rect rawBoundingBox = detection->boundingBox;
+
         if (!detections.empty() && boxSmoothingFactor > 0.0F)
         {
             const float keep = std::clamp(boxSmoothingFactor, 0.0F, 0.90F);
@@ -70,10 +78,16 @@ void Track::addDetection(
         }
         else
         {
-            constexpr float kStationaryMoveThresholdSq = 0.015F * 0.015F;
-            const float dx = centroid.x() - m_anchorCentroid.x();
-            const float dy = centroid.y() - m_anchorCentroid.y();
-            if ((dx * dx + dy * dy) > kStationaryMoveThresholdSq)
+            const float boxW = std::max(0.01F,
+                detection->boundingBox.max_corner().x() - detection->boundingBox.min_corner().x());
+            const float boxH = std::max(0.01F,
+                detection->boundingBox.max_corner().y() - detection->boundingBox.min_corner().y());
+            const float hysteresis = m_isStationary ? 1.4F : 1.0F;
+            const float threshX = std::max(0.025F, 0.22F * boxW) * hysteresis;
+            const float threshY = std::max(0.025F, 0.22F * boxH) * hysteresis;
+            const float normDx = (centroid.x() - m_anchorCentroid.x()) / threshX;
+            const float normDy = (centroid.y() - m_anchorCentroid.y()) / threshY;
+            if ((normDx * normDx + normDy * normDy) > 1.0F)
             {
                 m_anchorCentroid = centroid;
                 m_anchorTimestampUs = timestampUs;
@@ -92,19 +106,22 @@ void Track::addDetection(
         }
         detection->isStationary = m_isStationary;
 
-        const float candidateScore = detection->bestShotScore > 0.0F
-            ? detection->bestShotScore
-            : detection->confidence;
-        if (m_bestShotScore < 0.0F || candidateScore > m_bestShotScore * 1.10F)
+        if (!detection->isLowConfidence)
         {
-            m_bestShotScore = candidateScore;
-            m_bestShot = std::make_shared<BestShot>(BestShot{
-                detection->boundingBox,
-                detection->confidence,
-                detection->timestampUs,
-                m_id,
-            });
-            m_bestShotDirty = true;
+            const float candidateScore = detection->bestShotScore > 0.0F
+                ? detection->bestShotScore
+                : detection->confidence;
+            if (m_bestShotScore < 0.0F || candidateScore > m_bestShotScore * 1.10F)
+            {
+                m_bestShotScore = candidateScore;
+                m_bestShot = std::make_shared<BestShot>(BestShot{
+                    rawBoundingBox,
+                    detection->confidence,
+                    detection->timestampUs,
+                    m_id,
+                });
+                m_bestShotDirty = true;
+            }
         }
     }
 

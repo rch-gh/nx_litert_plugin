@@ -23,17 +23,17 @@ This is an open-source analytics plugin for Nx Meta / Network Optix VMS demonstr
   - **Per-camera FPS limiter, motion-synchronized buffering & async pipeline**:
     - Configurable `Max Inference FPS` (`detectionFrequencyFps`, default `5` fps) evenly interleaves frames via timestamp pacing when lower than the stream FPS.
     - `minMotionPercentage` (default `1%`) / `maxMotionPercentage` (default `80%`) evaluate active cells in Nx motion metadata to skip inference on minor noise, no-motion frames, unchanged consecutive motion areas, or scene-wide motion (e.g. rain/snow), with optional `detectOnlyInRois` gating.
-    - Non-blocking per-camera worker thread: `pushUncompressedVideoFrame()` and `settingsReceived()` return immediately without blocking Nx Server's stream/motion or UI threads; buffered YUV420 frames drain in chronological order once `IMotionMetadataPacket` timestamps catch up (with bounded `1.5s` / `60`-frame lag caps and `durationUs` spanning lag + inference interval).
+    - Non-blocking per-camera worker thread: `pushUncompressedVideoFrame()` and `settingsReceived()` return immediately without blocking Nx Server's stream/motion or UI threads; buffered YUV420 frames drain in chronological order once `IMotionMetadataPacket` timestamps catch up (with bounded `40ms` / `2`-frame lag caps and frame-aligned `durationUs`).
     - Handles dropped frames and stream discontinuities (backwards timestamp jumps or prolonged outages) by advancing lost-track age or flushing stale tracks and resetting pacing/motion state, and updates `forget_delay` in place when stream FPS changes without dropping active tracks.
   - **Shared global inference scheduler**: Coordinates bounded CPU worker slots across all cameras (`max(1, cores / threadCount)`) and serializes USB Coral EdgeTPU `Invoke()` calls in fair FIFO order after CPU preprocessing completes.
   - **Bounding boxes, tracking, stationary classification & Best Shots**:
-    - Dominant object color (`nx.sys.color` in `#RRGGBB`, sampled from the inner 60% of each box via a 64-bin weighted YUV420->RGB histogram and EMA-smoothed per track, with a cycling palette fallback) and sequential reusable `"ID"` attributes (freed on track eviction, always picking the lowest unused ID `>= 1`).
-    - Configurable EMA bounding-box smoothing (`boxSmoothingPct`, default `40%`).
+    - Dominant object color (`nx.sys.color` in `#RRGGBB`, sampled from the inner 60% of each box via a 64-bin weighted YUV420->RGB histogram and EMA-smoothed per track, with a cycling palette fallback), `"Confidence"` percentage attribute (`NN%`), and sequential reusable `"ID"` attributes (freed on track eviction, always picking the lowest unused ID `>= 1`).
+    - Configurable EMA bounding-box smoothing (`boxSmoothingPct`, default `15%`).
     - Stationary vs. moving classification (`Movement`: `"Moving"` / `"Stationary"` attribute, optional `ignoreStationaryObjects` suppression, periodic idle-track refresh so stopped objects retain their boxes/tracks, and `Stopped / Abandoned Object` events after `stationaryDurationSec`).
     - Y-plane sharpness, size, margin, and confidence-weighted Best-Shot selection.
-  - **Runtime telemetry & error logging**: Logs active accelerator (`CPU/XNNPACK` or `EdgeTPU` with USB device path and performance level), total / `motionRoi` / `fullFrame` inference counts, avg/max inference latency, effective inference FPS, frame-skip ratios, queue depth, and buffering lag every `telemetryIntervalSec` (default `60s`), and logs critical errors via `NX_PRINT` in addition to Nx diagnostic events.
+  - **Runtime telemetry & error logging**: Logs active accelerator (`CPU/XNNPACK` or `EdgeTPU` with USB device path and performance level), inference counts, avg/max inference latency, effective inference FPS, frame-skip ratios, queue depth, and buffering lag every `telemetryIntervalSec` (default `60s`), and logs critical errors via `NX_PRINT` in addition to Nx diagnostic events.
 - **libyuv + YUV420**: Requests `needUncompressedVideoFrames_yuv420` directly from Nx Server, downscales in I420 space (`libyuv::I420Scale` with `kFilterBox`), and converts directly to RGB24 (`libyuv::I420ToRAW`), completely eliminating OpenCV and full-frame BGR conversions.
-- **Pure C++ Tracking-by-Matching (`src/tbm/`)**: Derived from OpenCV's `tbm` tracker, using `libyuv::ScalePlane` (`kFilterLinear`) on the Y plane combined with a 16-bin U/V chroma histogram, IoU-weighted spatial affinity, EMA-blended appearance templates, two-stage association (live tracks first, then lost tracks), and Kuhn-Munkres assignment without OpenCV or a separate ReID network.
+- **Pure C++ ByteTrack + BoT-SORT-lite Tracker (`src/tbm/`)**: Replaces OpenCV's legacy TBM motion/affinity heuristic with a self-contained, `dt`-aware 8-state Kalman filter (`[cx, cy, w, h, vx, vy, vw, vh]`), two-stage **ByteTrack** association (Stage 1 matches high-confidence detections via **BoT-SORT-lite** IoU + `libyuv::ScalePlane` Y-plane + EMA-smoothed 16-bin U/V chroma similarity with spatial/class pre-gating, crossing-overlap appearance freezing, and Kuhn-Munkres assignment; Stage 2 recovers occluded/blurred tracks against low-confidence detections down to `0.35` via IoU without polluting appearance templates, extracting chroma/color features, or spawning false-positive/duplicate tracks), smooth Kalman coasting across skipped inference frames and brief detector misses, O(1) per-track state with in-place track pruning, and wall-clock (`forget_delay_us`) / scale-invariant matching for consistent tracking across arbitrary stream frame rates (including VFR) and resolutions. Motion metadata is used solely for motion-threshold gating (`minMotionPercentage` / `maxMotionPercentage` / `detectOnlyInRois` / identical-mask skip), and every inference runs on the full frame.
 - **Removed `src/app`**: The standalone OpenCV HighGUI/VideoIO test application has been removed.
 
 ## Camera Configuration & UI
@@ -93,3 +93,33 @@ On success, the built plugin and distribution archive appear at:
 
 To install the plugin, unpack `nx_litert_plugin.zip` (or copy `libnx_litert_plugin.so` along with your `.tflite` model files) into:
 `<nx_server_installation_dir>/bin/plugins/nx_litert_plugin/`
+
+## Obtaining Models
+
+Only **quantized (`uint8` / `int8`)** `.tflite` models are supported (FP32 models are disabled). Place model files in the plugin directory (next to `libnx_litert_plugin.so`), using the expected filename prefixes (`ssdlite_mobiledet*`, `ssd_mobilenet_v2*`, `yolov8*`, `yolov9*`, `yolo26*` / `yolov26*`) with an `_edgetpu.tflite` suffix for Coral EdgeTPU models.
+
+### 1. Coral Edge TPU Pre-Compiled Models (`ssdlite_mobiledet`, `ssd_mobilenet_v2`)
+
+Pre-quantized CPU and EdgeTPU COCO models can be downloaded from the Coral model archive:
+- **Coral Object Detection Models:** https://coral.ai/models/object-detection/
+- **Coral Test Data Repository (direct `.tflite` / `_edgetpu.tflite` files):** https://github.com/google-coral/test_data
+
+Recommended files:
+- **SSDLite MobileDet:** `ssdlite_mobiledet_coco_qat_postprocess.tflite` (CPU) and `ssdlite_mobiledet_coco_qat_postprocess_edgetpu.tflite` (EdgeTPU)
+- **SSD MobileNet v2:** `ssd_mobilenet_v2_coco_quant_postprocess.tflite` (CPU) and `ssd_mobilenet_v2_coco_quant_postprocess_edgetpu.tflite` (EdgeTPU)
+
+### 2. Ultralytics YOLO Export (`yolov8`, `yolov9`, `yolo26`)
+
+Quantized INT8 `.tflite` and EdgeTPU models can be exported directly using Ultralytics:
+- **Ultralytics TFLite Integration:** https://docs.ultralytics.com/integrations/tflite/
+- **Ultralytics Coral Edge TPU Integration:** https://docs.ultralytics.com/integrations/coral-edge-tpu/
+
+Example exports (`imgsz=320` for faster inference or `imgsz=640` for higher small-object recall):
+```bash
+# Quantized INT8 TFLite (CPU)
+yolo export model=yolov8n.pt format=tflite int8=True imgsz=320
+
+# Quantized INT8 + EdgeTPU compiled (_edgetpu.tflite)
+yolo export model=yolov8n.pt format=edgetpu imgsz=320
+```
+Rename or copy the resulting `*int8.tflite` / `*_edgetpu.tflite` files into the plugin folder (for example, `yolov8n_int8.tflite`, `yolov8n_int8_edgetpu.tflite`, `yolo26n_full_integer_quant.tflite`, `yolo26n_full_integer_quant_edgetpu.tflite`).

@@ -13,6 +13,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "kalman_filter.hpp"
 #include "tbm_types.hpp"
 
 namespace tbm {
@@ -30,6 +31,8 @@ struct TrackedObject {
     uint8_t dom_g = 0;
     uint8_t dom_b = 0;
     bool has_dom_color = false;
+    bool is_low_conf = false;
+    bool is_predicted = false;
 
     TrackedObject()
         : confidence(-1),
@@ -48,7 +51,7 @@ struct TrackedObject {
           timestamp(0) {}
 };
 
-using TrackedObjects = std::deque<TrackedObject>;
+using TrackedObjects = std::vector<TrackedObject>;
 
 inline bool operator==(const TrackedObject& first, const TrackedObject& second) {
     return first.rect == second.rect &&
@@ -134,6 +137,14 @@ struct TrackerParams {
     bool drop_forgotten_tracks;
     int max_num_objects_in_track;
 
+    // ByteTrack + BoT-SORT-lite parameters
+    float iou_weight;
+    float low_conf_iou_thr;
+    float iou_gate_thr;
+    size_t max_coast_inferences;
+    uint64_t max_coast_duration_us;
+    uint64_t forget_delay_us;
+
     TrackerParams();
 };
 
@@ -143,10 +154,17 @@ public:
         : objects(objs),
           predicted_rect(!objs.empty() ? objs.back().rect : Rect()),
           descriptor_fast(descriptor_fast_),
+          ema_chroma_hist(!objs.empty() ? objs.back().chroma_hist : std::array<uint8_t, 16>{}),
+          has_ema_chroma(!objs.empty() && objs.back().has_chroma),
           lost(0),
+          missed_inferences(0),
+          last_seen_timestamp(!objs.empty() ? objs.back().timestamp : 0),
+          conf_sum(!objs.empty() && objs.back().confidence >= 0.0 ? objs.back().confidence : 0.0),
+          conf_count(!objs.empty() && objs.back().confidence >= 0.0 ? 1 : 0),
           length(1) {
         TBM_CHECK(!objs.empty());
         first_object = objs[0];
+        kf.init(objs.back().rect);
     }
 
     bool empty() const { return objects.empty(); }
@@ -165,7 +183,14 @@ public:
     TrackedObjects objects;
     Rect predicted_rect;
     Mat descriptor_fast;
+    std::array<uint8_t, 16> ema_chroma_hist{};
+    bool has_ema_chroma = false;
+    KalmanBoxFilter kf;
     size_t lost;
+    size_t missed_inferences;
+    uint64_t last_seen_timestamp;
+    double conf_sum;
+    size_t conf_count;
     TrackedObject first_object;
     size_t length;
 };
@@ -178,7 +203,7 @@ public:
     virtual ~ITrackerByMatching() = default;
 
     virtual void process(const Mat& frame, const TrackedObjects& detections,
-                         uint64_t timestamp) = 0;
+                         uint64_t timestamp, bool has_detections = true) = 0;
 
     virtual const TrackerParams& params() const = 0;
     virtual void setParams(const TrackerParams& params) = 0;

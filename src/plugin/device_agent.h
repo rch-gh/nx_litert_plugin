@@ -62,6 +62,7 @@ public:
             uint8_t domG = 0;
             uint8_t domB = 0;
             bool hasDomColor = false;
+            int confidencePct = -1;
         };
 
         struct RetiredTrackEntry
@@ -89,10 +90,9 @@ public:
 
         void releaseExpiredRetired(int64_t nowUs) noexcept
         {
-            constexpr int64_t kIdReuseCooldownUs = 180000000LL; // 3 minutes
-            while (!retiredIds.empty() && (nowUs - retiredIds.front().retiredAtUs) >= kIdReuseCooldownUs)
+            constexpr int64_t kSpatialReacquireWindowUs = 30000000LL; // 30 s
+            while (!retiredIds.empty() && (nowUs - retiredIds.front().retiredAtUs) >= kSpatialReacquireWindowUs)
             {
-                activeIds.erase(retiredIds.front().id);
                 retiredIds.pop_front();
             }
         }
@@ -109,6 +109,7 @@ public:
                     {
                         if (infoIt->second.id > 0)
                         {
+                            activeIds.erase(infoIt->second.id);
                             retiredIds.push_back(RetiredTrackEntry{
                                 infoIt->second.id,
                                 nowUs,
@@ -161,8 +162,6 @@ private:
     {
         int64_t framesReceived = 0;
         int64_t inferencesRun = 0;
-        int64_t inferencesMotionRoi = 0;
-        int64_t inferencesFullFrame = 0;
         int64_t totalInferenceUs = 0;
         int64_t maxInferenceUs = 0;
         int64_t totalLagUs = 0;
@@ -179,8 +178,6 @@ private:
         {
             framesReceived = 0;
             inferencesRun = 0;
-            inferencesMotionRoi = 0;
-            inferencesFullFrame = 0;
             totalInferenceUs = 0;
             maxInferenceUs = 0;
             totalLagUs = 0;
@@ -199,8 +196,8 @@ private:
     {
         int64_t timestampUs = 0;
         bool isEmpty = false;
+        bool isFallback = false;
         float motionPct = 0.0F;
-        NormalizedCropRoi motionRoi;
         std::vector<uint8_t> motionMask;
     };
 
@@ -209,7 +206,6 @@ private:
         const PendingMotionPacket* motionPacket,
         bool hasSeenMotionMetadata,
         int64_t latestMotionTimestampUs,
-        NormalizedCropRoi* outMotionRoi = nullptr,
         std::vector<uint8_t>* outMotionMask = nullptr,
         bool* outResetMotionHistory = nullptr,
         SkipReason* outSkipReason = nullptr) const noexcept;
@@ -273,6 +269,9 @@ private:
     std::shared_ptr<const Config> m_config;
     std::atomic<bool> m_terminated{false};
     std::atomic<bool> m_activeForProcessing{false};
+    std::atomic<bool> m_hasActiveTracks{false};
+    std::atomic<int64_t> m_nextInferenceTsAtomic{0};
+    int64_t m_lastEnqueuedTimestampUs = 0;
     std::atomic<int> m_activeModelType{-1};
     std::atomic<bool> m_activeIsEdgeTpu{false};
     int64_t m_frameIndex = -1;
@@ -288,6 +287,7 @@ private:
     std::deque<BufferedYuvFrame> m_frameBuffer;
     std::vector<BufferedYuvFrame> m_recycledFrameBuffers;
     std::deque<PendingMotionPacket> m_pendingMotion;
+    std::optional<PendingMotionPacket> m_latestMotionPacket;
     float m_fps = 30.0F;
     int m_detectionFrequencyFps = 5;
     int64_t m_nextInferenceTimestampUs = 0;

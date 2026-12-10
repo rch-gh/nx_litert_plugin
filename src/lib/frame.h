@@ -40,7 +40,6 @@ struct Frame
     const int uStride;
     const uint8_t* const vData;
     const int vStride;
-    NormalizedCropRoi motionRoi;
 
 public:
     Frame(
