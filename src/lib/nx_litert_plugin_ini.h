@@ -11,6 +11,7 @@ struct Ini: public nx::kit::IniConfig
     Ini(): IniConfig("nx_litert_plugin.ini") { reload(); }
 
     NX_INI_FLAG(1, enableOutput, "");
+    NX_INI_FLAG(0, verboseDetectionLog, "");
 };
 
 inline Ini& ini()

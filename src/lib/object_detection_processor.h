@@ -3,6 +3,7 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 
 #include <nx/sdk/analytics/helpers/object_metadata.h> //< TODO: Remove the dependency.
 #include <nx/sdk/helpers/log_utils.h>
@@ -27,6 +28,13 @@ public:
         EventList events;
         RoiProcessor::Result roiEvents;
         bool backpressureSkipped = false;
+        bool preprocessed = false;
+        bool inferred = false;
+        bool postprocessed = false;
+        bool cropped = false;
+        int64_t preprocessUs = 0;
+        int64_t inferUs = 0;
+        int64_t postprocessUs = 0;
     };
 
 public:
@@ -35,13 +43,21 @@ public:
         nx::sdk::LogUtils logUtils,
         const std::shared_ptr<const Config>& config = std::make_shared<const Config>());
 
-    Result run(const Frame& frame, bool needToDetectObjects);
+    Result run(
+        const Frame& frame,
+        bool needToDetectObjects,
+        const std::optional<NormalizedCropRoi>& cropRoi = std::nullopt);
     void advanceMissedFrames(size_t missedFrames);
     Result resetOnStreamDiscontinuity();
     void setConfig(const std::shared_ptr<const Config> config);
     void setFps(float fps);
     bool isTerminated() const { return m_terminated; };
     bool hasActiveTracks() const { return m_personTracker && m_personTracker->hasActiveTracks(); }
+    bool areAllTracksStationary() const noexcept { return m_personTracker && m_personTracker->areAllTracksStationary(); }
+    std::optional<NormalizedCropRoi> activeTracksBounds() const noexcept
+    {
+        return m_personTracker ? m_personTracker->activeTracksBounds() : std::nullopt;
+    }
     bool isTrackActive(const nx::sdk::Uuid& trackId) const { return m_personTracker && m_personTracker->isTrackActive(trackId); }
     void reinitializeObjectTrackerOnFrameSizeChanges(const Frame &frame);
 

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstring>
 #include <vector>
 
 #include <libyuv.h>
@@ -101,6 +102,8 @@ std::shared_ptr<Detection> makeCocoDetection(
     float confidence,
     int64_t timestampUs,
     const NormalizedCropRoi& activeCrop,
+    float letterboxPadX,
+    float letterboxPadY,
     const Config& config)
 {
     const CocoClassInfo* info = findCocoClassInfo(classId);
@@ -116,10 +119,13 @@ std::shared_ptr<Detection> makeCocoDetection(
         return {};
     }
 
-    xMin = std::clamp(xMin, 0.0F, 1.0F);
-    yMin = std::clamp(yMin, 0.0F, 1.0F);
-    xMax = std::clamp(xMax, 0.0F, 1.0F);
-    yMax = std::clamp(yMax, 0.0F, 1.0F);
+    // Undo letterbox padding (if applied) before mapping back to crop & full-frame coordinates.
+    const float effW = std::max(1e-4F, 1.0F - 2.0F * letterboxPadX);
+    const float effH = std::max(1e-4F, 1.0F - 2.0F * letterboxPadY);
+    xMin = std::clamp((xMin - letterboxPadX) / effW, 0.0F, 1.0F);
+    yMin = std::clamp((yMin - letterboxPadY) / effH, 0.0F, 1.0F);
+    xMax = std::clamp((xMax - letterboxPadX) / effW, 0.0F, 1.0F);
+    yMax = std::clamp((yMax - letterboxPadY) / effH, 0.0F, 1.0F);
 
     const float cropW = activeCrop.xMax - activeCrop.xMin;
     const float cropH = activeCrop.yMax - activeCrop.yMin;
@@ -158,8 +164,16 @@ DetectionList postprocessYoloAnchorGrid(
     int inputWidth,
     int inputHeight,
     const NormalizedCropRoi& activeCrop,
+    float letterboxPadX,
+    float letterboxPadY,
     const Config& config,
-    const char* modelLabel)
+    const char* modelLabel,
+    std::vector<int8_t>& bestRawI8,
+    std::vector<uint8_t>& bestRawU8,
+    std::vector<int8_t>& bestCls,
+    std::vector<ObjectDetector::YoloCandidate>& candidates,
+    std::vector<uint8_t>& suppressed,
+    std::vector<int>& enabledClasses)
 {
     if (interpreter->outputs().empty())
         throw InferenceError(std::string(modelLabel) + " model has no output tensors.");
@@ -193,19 +207,16 @@ DetectionList postprocessYoloAnchorGrid(
     const float invW = isNormalized ? 1.0F : (1.0F / static_cast<float>(inputWidth));
     const float invH = isNormalized ? 1.0F : (1.0F / static_cast<float>(inputHeight));
 
-    struct Candidate
-    {
-        int classId;
-        Rect box;
-        float score;
-    };
     static constexpr int kSupportedCocoClassIds[] = {
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+        0, 1, 2, 3, 4, 5, 6, 7, 8,
+        14, 15, 16, 17, 18, 19,
+        24, 25, 26, 28, 39, 56, 57, 58, 60, 73
     };
 
     const int numClasses = numAttrs - 4;
-    std::vector<int> enabledClasses;
-    enabledClasses.reserve(sizeof(kSupportedCocoClassIds) / sizeof(kSupportedCocoClassIds[0]));
+    enabledClasses.clear();
+    if (enabledClasses.capacity() < sizeof(kSupportedCocoClassIds) / sizeof(kSupportedCocoClassIds[0]))
+        enabledClasses.reserve(sizeof(kSupportedCocoClassIds) / sizeof(kSupportedCocoClassIds[0]));
     for (int c : kSupportedCocoClassIds)
     {
         if (c >= numClasses)
@@ -216,8 +227,9 @@ DetectionList postprocessYoloAnchorGrid(
     if (enabledClasses.empty())
         return {};
 
-    std::vector<Candidate> candidates;
-    candidates.reserve(64);
+    candidates.clear();
+    if (candidates.capacity() < 64)
+        candidates.reserve(64);
     const TfLiteType outType = outputTensor->type;
     const float minAnyConf = std::min(config.minEnabledConfidence(), kByteTrackLowConfFloor);
     const int minRawScore = computeMinRawScore(outputTensor, minAnyConf);
@@ -227,8 +239,8 @@ DetectionList postprocessYoloAnchorGrid(
         if (minRawScore >= 127)
             return {};
         const int8_t minRaw = static_cast<int8_t>(std::max(-128, minRawScore));
-        std::vector<int8_t> bestRaw(static_cast<size_t>(numBoxes), minRaw);
-        std::vector<int8_t> bestCls(static_cast<size_t>(numBoxes), -1);
+        bestRawI8.assign(static_cast<size_t>(numBoxes), minRaw);
+        bestCls.assign(static_cast<size_t>(numBoxes), -1);
 
         for (int c : enabledClasses)
         {
@@ -239,11 +251,11 @@ DetectionList postprocessYoloAnchorGrid(
             for (; i + 16 <= numBoxes; i += 16)
             {
                 const int8x16_t vRow = vld1q_s8(row + i);
-                const int8x16_t vBest = vld1q_s8(bestRaw.data() + i);
+                const int8x16_t vBest = vld1q_s8(bestRawI8.data() + i);
                 const uint8x16_t mask = vcgtq_s8(vRow, vBest);
                 if (vmaxvq_u8(mask) != 0)
                 {
-                    vst1q_s8(bestRaw.data() + i, vbslq_s8(mask, vRow, vBest));
+                    vst1q_s8(bestRawI8.data() + i, vbslq_s8(mask, vRow, vBest));
                     const int8x16_t vOldCls = vld1q_s8(bestCls.data() + i);
                     vst1q_s8(bestCls.data() + i, vbslq_s8(mask, vCls, vOldCls));
                 }
@@ -251,9 +263,9 @@ DetectionList postprocessYoloAnchorGrid(
 #endif
             for (; i < numBoxes; ++i)
             {
-                if (row[i] > bestRaw[i])
+                if (row[i] > bestRawI8[i])
                 {
-                    bestRaw[i] = row[i];
+                    bestRawI8[i] = row[i];
                     bestCls[i] = static_cast<int8_t>(c);
                 }
             }
@@ -261,18 +273,24 @@ DetectionList postprocessYoloAnchorGrid(
 
         const float scale = outputTensor->params.scale;
         const int32_t zp = outputTensor->params.zero_point;
+        const float scaleW = scale * invW;
+        const float scaleH = scale * invH;
+        const int8_t* xRow = outputTensor->data.int8;
+        const int8_t* yRow = xRow + numBoxes;
+        const int8_t* wRow = yRow + numBoxes;
+        const int8_t* hRow = wRow + numBoxes;
         for (int i = 0; i < numBoxes; ++i)
         {
             if (bestCls[i] < 0)
                 continue;
-            const float cx = at(0, i) * invW;
-            const float cy = at(1, i) * invH;
-            const float w = at(2, i) * invW;
-            const float h = at(3, i) * invH;
+            const float cx = (static_cast<int>(xRow[i]) - zp) * scaleW;
+            const float cy = (static_cast<int>(yRow[i]) - zp) * scaleH;
+            const float w = (static_cast<int>(wRow[i]) - zp) * scaleW;
+            const float h = (static_cast<int>(hRow[i]) - zp) * scaleH;
             candidates.push_back({
                 static_cast<int>(bestCls[i]),
                 Rect({cx - 0.5F * w, cy - 0.5F * h}, {cx + 0.5F * w, cy + 0.5F * h}),
-                (static_cast<int>(bestRaw[i]) - zp) * scale,
+                (static_cast<int>(bestRawI8[i]) - zp) * scale,
             });
         }
     }
@@ -281,8 +299,8 @@ DetectionList postprocessYoloAnchorGrid(
         if (minRawScore >= 255)
             return {};
         const uint8_t minRaw = static_cast<uint8_t>(std::max(0, minRawScore));
-        std::vector<uint8_t> bestRaw(static_cast<size_t>(numBoxes), minRaw);
-        std::vector<int8_t> bestCls(static_cast<size_t>(numBoxes), -1);
+        bestRawU8.assign(static_cast<size_t>(numBoxes), minRaw);
+        bestCls.assign(static_cast<size_t>(numBoxes), -1);
 
         for (int c : enabledClasses)
         {
@@ -293,11 +311,11 @@ DetectionList postprocessYoloAnchorGrid(
             for (; i + 16 <= numBoxes; i += 16)
             {
                 const uint8x16_t vRow = vld1q_u8(row + i);
-                const uint8x16_t vBest = vld1q_u8(bestRaw.data() + i);
+                const uint8x16_t vBest = vld1q_u8(bestRawU8.data() + i);
                 const uint8x16_t mask = vcgtq_u8(vRow, vBest);
                 if (vmaxvq_u8(mask) != 0)
                 {
-                    vst1q_u8(bestRaw.data() + i, vbslq_u8(mask, vRow, vBest));
+                    vst1q_u8(bestRawU8.data() + i, vbslq_u8(mask, vRow, vBest));
                     const int8x16_t vOldCls = vld1q_s8(bestCls.data() + i);
                     vst1q_s8(bestCls.data() + i, vbslq_s8(mask, vCls, vOldCls));
                 }
@@ -305,9 +323,9 @@ DetectionList postprocessYoloAnchorGrid(
 #endif
             for (; i < numBoxes; ++i)
             {
-                if (row[i] > bestRaw[i])
+                if (row[i] > bestRawU8[i])
                 {
-                    bestRaw[i] = row[i];
+                    bestRawU8[i] = row[i];
                     bestCls[i] = static_cast<int8_t>(c);
                 }
             }
@@ -315,18 +333,24 @@ DetectionList postprocessYoloAnchorGrid(
 
         const float scale = outputTensor->params.scale;
         const int32_t zp = outputTensor->params.zero_point;
+        const float scaleW = scale * invW;
+        const float scaleH = scale * invH;
+        const uint8_t* xRow = outputTensor->data.uint8;
+        const uint8_t* yRow = xRow + numBoxes;
+        const uint8_t* wRow = yRow + numBoxes;
+        const uint8_t* hRow = wRow + numBoxes;
         for (int i = 0; i < numBoxes; ++i)
         {
             if (bestCls[i] < 0)
                 continue;
-            const float cx = at(0, i) * invW;
-            const float cy = at(1, i) * invH;
-            const float w = at(2, i) * invW;
-            const float h = at(3, i) * invH;
+            const float cx = (static_cast<int>(xRow[i]) - zp) * scaleW;
+            const float cy = (static_cast<int>(yRow[i]) - zp) * scaleH;
+            const float w = (static_cast<int>(wRow[i]) - zp) * scaleW;
+            const float h = (static_cast<int>(hRow[i]) - zp) * scaleH;
             candidates.push_back({
                 static_cast<int>(bestCls[i]),
                 Rect({cx - 0.5F * w, cy - 0.5F * h}, {cx + 0.5F * w, cy + 0.5F * h}),
-                (static_cast<int>(bestRaw[i]) - zp) * scale,
+                (static_cast<int>(bestRawU8[i]) - zp) * scale,
             });
         }
     }
@@ -401,16 +425,17 @@ DetectionList postprocessYoloAnchorGrid(
     if (candidates.size() > kMaxYoloCandidates)
     {
         std::partial_sort(candidates.begin(), candidates.begin() + kMaxYoloCandidates, candidates.end(),
-            [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
+            [](const ObjectDetector::YoloCandidate& a, const ObjectDetector::YoloCandidate& b) { return a.score > b.score; });
         candidates.resize(kMaxYoloCandidates);
     }
     else
     {
         std::sort(candidates.begin(), candidates.end(),
-            [](const Candidate& a, const Candidate& b) { return a.score > b.score; });
+            [](const ObjectDetector::YoloCandidate& a, const ObjectDetector::YoloCandidate& b) { return a.score > b.score; });
     }
 
-    std::vector<uint8_t> suppressed(candidates.size(), 0);
+    constexpr float kCrossClassNmsIouThreshold = 0.75F;
+    suppressed.assign(candidates.size(), 0);
     DetectionList result;
     result.reserve(candidates.size());
     for (size_t i = 0; i < candidates.size(); ++i)
@@ -418,6 +443,7 @@ DetectionList postprocessYoloAnchorGrid(
         if (suppressed[i])
             continue;
 
+        const CocoClassInfo* infoI = findCocoClassInfo(candidates[i].classId);
         if (auto det = makeCocoDetection(
                 candidates[i].classId,
                 candidates[i].box.min_corner().x(),
@@ -427,6 +453,8 @@ DetectionList postprocessYoloAnchorGrid(
                 candidates[i].score,
                 timestampUs,
                 activeCrop,
+                letterboxPadX,
+                letterboxPadY,
                 config))
         {
             result.push_back(std::move(det));
@@ -434,11 +462,22 @@ DetectionList postprocessYoloAnchorGrid(
 
         for (size_t j = i + 1; j < candidates.size(); ++j)
         {
-            if (!suppressed[j] &&
-                candidates[i].classId == candidates[j].classId &&
-                computeIoU(candidates[i].box, candidates[j].box) > kYoloNmsIouThreshold)
+            if (suppressed[j])
+                continue;
+            const float iou = computeIoU(candidates[i].box, candidates[j].box);
+            if (candidates[i].classId == candidates[j].classId)
             {
-                suppressed[j] = true;
+                if (iou > kYoloNmsIouThreshold)
+                    suppressed[j] = true;
+            }
+            else if (iou > kCrossClassNmsIouThreshold)
+            {
+                const CocoClassInfo* infoJ = findCocoClassInfo(candidates[j].classId);
+                if (infoI && infoJ &&
+                    std::string_view(infoI->objectTypeId) == std::string_view(infoJ->objectTypeId))
+                {
+                    suppressed[j] = true;
+                }
             }
         }
     }
@@ -631,13 +670,16 @@ void ObjectDetector::onModelLoaded()
         << ", quantized type=" << (m_inputType == kTfLiteUInt8 ? "uint8" : "int8");
 }
 
-DetectionList ObjectDetector::run(const Frame& frame, bool* outBackpressureSkipped)
+DetectionList ObjectDetector::run(
+    const Frame& frame,
+    RunStats* outStats,
+    const std::optional<NormalizedCropRoi>& cropRoi)
 {
-    if (outBackpressureSkipped)
-        *outBackpressureSkipped = false;
+    if (outStats)
+        *outStats = {};
     try
     {
-        return runImpl(frame, outBackpressureSkipped);
+        return runImpl(frame, outStats, cropRoi);
     }
     catch (const std::exception& e)
     {
@@ -645,17 +687,50 @@ DetectionList ObjectDetector::run(const Frame& frame, bool* outBackpressureSkipp
     }
 }
 
-void ObjectDetector::preprocessFrame(const Frame& frame, tflite::Interpreter* interpreter)
+void ObjectDetector::preprocessFrame(
+    const Frame& frame,
+    tflite::Interpreter* interpreter,
+    const std::optional<NormalizedCropRoi>& cropRoi)
 {
     if (!frame.yData || !frame.uData || !frame.vData || frame.width <= 0 || frame.height <= 0)
         throw InferenceError("Empty YUV420 input frame.");
 
-    // Determine even-aligned I420 crop from motion ROI if it meaningfully reduces area (< 85%).
+    // Determine even-aligned I420 crop from configured/motion ROI if it meaningfully reduces area (< 85%).
     int srcX = 0;
     int srcY = 0;
     int srcW = frame.width;
     int srcH = frame.height;
     m_activeCrop = {};
+
+    if (cropRoi && !cropRoi->isFullFrame() && frame.width >= 4 && frame.height >= 4)
+    {
+        const float nX1 = std::clamp(cropRoi->xMin, 0.0F, 1.0F);
+        const float nY1 = std::clamp(cropRoi->yMin, 0.0F, 1.0F);
+        const float nX2 = std::clamp(cropRoi->xMax, nX1, 1.0F);
+        const float nY2 = std::clamp(cropRoi->yMax, nY1, 1.0F);
+        const float cropW = nX2 - nX1;
+        const float cropH = nY2 - nY1;
+        if (cropW > 0.05F && cropH > 0.05F && (cropW * cropH) < 0.85F)
+        {
+            const int x1 = std::clamp(static_cast<int>(std::floor(nX1 * frame.width)), 0, frame.width - 2) & ~1;
+            const int y1 = std::clamp(static_cast<int>(std::floor(nY1 * frame.height)), 0, frame.height - 2) & ~1;
+            const int x2 = std::clamp(static_cast<int>(std::ceil(nX2 * frame.width)) + 1, x1 + 2, frame.width) & ~1;
+            const int y2 = std::clamp(static_cast<int>(std::ceil(nY2 * frame.height)) + 1, y1 + 2, frame.height) & ~1;
+            if (x2 > x1 && y2 > y1)
+            {
+                srcX = x1;
+                srcY = y1;
+                srcW = x2 - x1;
+                srcH = y2 - y1;
+                m_activeCrop = {
+                    static_cast<float>(srcX) / static_cast<float>(frame.width),
+                    static_cast<float>(srcY) / static_cast<float>(frame.height),
+                    static_cast<float>(srcX + srcW) / static_cast<float>(frame.width),
+                    static_cast<float>(srcY + srcH) / static_cast<float>(frame.height),
+                };
+            }
+        }
+    }
 
     const int dstW = m_networkInputWidth;
     const int dstH = m_networkInputHeight;
@@ -669,29 +744,94 @@ void ObjectDetector::preprocessFrame(const Frame& frame, tflite::Interpreter* in
     int uStride = frame.uStride;
     int vStride = frame.vStride;
 
+    m_letterboxPadX = 0.0F;
+    m_letterboxPadY = 0.0F;
+
     if (srcW != dstW || srcH != dstH)
     {
-        m_scaledY.resize(static_cast<size_t>(dstW) * dstH);
-        m_scaledU.resize(static_cast<size_t>(dstChromaW) * dstChromaH);
-        m_scaledV.resize(static_cast<size_t>(dstChromaW) * dstChromaH);
+        const float scale = std::min(
+            static_cast<float>(dstW) / static_cast<float>(srcW),
+            static_cast<float>(dstH) / static_cast<float>(srcH));
+        int scaledW = std::clamp(static_cast<int>(std::lround(srcW * scale)), 2, dstW) & ~1;
+        int scaledH = std::clamp(static_cast<int>(std::lround(srcH * scale)), 2, dstH) & ~1;
+        if (scaledW == dstW && scaledH == dstH)
+        {
+            m_workY.resize(static_cast<size_t>(dstW) * dstH);
+            m_workU.resize(static_cast<size_t>(dstChromaW) * dstChromaH);
+            m_workV.resize(static_cast<size_t>(dstChromaW) * dstChromaH);
 
-        libyuv::I420Scale(
-            yPlane, yStride,
-            uPlane, uStride,
-            vPlane, vStride,
-            srcW, srcH,
-            m_scaledY.data(), dstW,
-            m_scaledU.data(), dstChromaW,
-            m_scaledV.data(), dstChromaW,
-            dstW, dstH,
-            libyuv::kFilterBilinear);
+            libyuv::I420Scale(
+                yPlane, yStride,
+                uPlane, uStride,
+                vPlane, vStride,
+                srcW, srcH,
+                m_workY.data(), dstW,
+                m_workU.data(), dstChromaW,
+                m_workV.data(), dstChromaW,
+                dstW, dstH,
+                libyuv::kFilterLinear);
 
-        yPlane = m_scaledY.data();
-        uPlane = m_scaledU.data();
-        vPlane = m_scaledV.data();
-        yStride = dstW;
-        uStride = dstChromaW;
-        vStride = dstChromaW;
+            yPlane = m_workY.data();
+            uPlane = m_workU.data();
+            vPlane = m_workV.data();
+            yStride = dstW;
+            uStride = dstChromaW;
+            vStride = dstChromaW;
+        }
+        else
+        {
+            const int padLeft = ((dstW - scaledW) / 2) & ~1;
+            const int padTop = ((dstH - scaledH) / 2) & ~1;
+
+            m_workY.resize(static_cast<size_t>(dstW) * dstH);
+            m_workU.resize(static_cast<size_t>(dstChromaW) * dstChromaH);
+            m_workV.resize(static_cast<size_t>(dstChromaW) * dstChromaH);
+
+            auto fillBorders = [](uint8_t* plane, int w, int h, int x0, int y0, int sw, int sh, uint8_t val) {
+                if (y0 > 0)
+                    std::memset(plane, val, static_cast<size_t>(y0) * w);
+                const int yEnd = y0 + sh;
+                if (yEnd < h)
+                    std::memset(plane + static_cast<size_t>(yEnd) * w, val, static_cast<size_t>(h - yEnd) * w);
+                const int xEnd = x0 + sw;
+                if (x0 > 0 || xEnd < w)
+                {
+                    for (int y = y0; y < yEnd; ++y)
+                    {
+                        uint8_t* row = plane + static_cast<size_t>(y) * w;
+                        if (x0 > 0)
+                            std::memset(row, val, static_cast<size_t>(x0));
+                        if (xEnd < w)
+                            std::memset(row + xEnd, val, static_cast<size_t>(w - xEnd));
+                    }
+                }
+            };
+
+            fillBorders(m_workY.data(), dstW, dstH, padLeft, padTop, scaledW, scaledH, 114);
+            fillBorders(m_workU.data(), dstChromaW, dstChromaH, padLeft / 2, padTop / 2, scaledW / 2, scaledH / 2, 128);
+            fillBorders(m_workV.data(), dstChromaW, dstChromaH, padLeft / 2, padTop / 2, scaledW / 2, scaledH / 2, 128);
+
+            libyuv::I420Scale(
+                yPlane, yStride,
+                uPlane, uStride,
+                vPlane, vStride,
+                srcW, srcH,
+                m_workY.data() + static_cast<size_t>(padTop) * dstW + padLeft, dstW,
+                m_workU.data() + static_cast<size_t>(padTop / 2) * dstChromaW + (padLeft / 2), dstChromaW,
+                m_workV.data() + static_cast<size_t>(padTop / 2) * dstChromaW + (padLeft / 2), dstChromaW,
+                scaledW, scaledH,
+                libyuv::kFilterLinear);
+
+            m_letterboxPadX = static_cast<float>(padLeft) / static_cast<float>(dstW);
+            m_letterboxPadY = static_cast<float>(padTop) / static_cast<float>(dstH);
+
+            yPlane = m_workY.data();
+            uPlane = m_workU.data();
+            vPlane = m_workV.data();
+            yStride = dstW;
+            uStride = dstChromaW;
+            vStride = dstChromaW;
+        }
     }
 
     TfLiteTensor* inputTensor = interpreter->input_tensor(0);
@@ -851,7 +991,8 @@ DetectionList ObjectDetector::postprocessSsd(int64_t timestampUs, const tflite::
         const float yMax = readTensorFloat(boxesTensor, i * 4 + 2);
         const float xMax = readTensorFloat(boxesTensor, i * 4 + 3);
         if (auto det = makeCocoDetection(
-                classId, xMin, yMin, xMax, yMax, score, timestampUs, m_activeCrop, *m_config))
+                classId, xMin, yMin, xMax, yMax, score, timestampUs,
+                m_activeCrop, m_letterboxPadX, m_letterboxPadY, *m_config))
         {
             result.push_back(std::move(det));
         }
@@ -867,8 +1008,16 @@ DetectionList ObjectDetector::postprocessYolov8(int64_t timestampUs, const tflit
         m_networkInputWidth,
         m_networkInputHeight,
         m_activeCrop,
+        m_letterboxPadX,
+        m_letterboxPadY,
         *m_config,
-        "YOLOv8");
+        "YOLOv8",
+        m_yoloScratch.bestRawI8,
+        m_yoloScratch.bestRawU8,
+        m_yoloScratch.bestCls,
+        m_yoloScratch.candidates,
+        m_yoloScratch.suppressed,
+        m_yoloScratch.enabledClasses);
 }
 
 DetectionList ObjectDetector::postprocessYolo26(int64_t timestampUs, const tflite::Interpreter* interpreter) const
@@ -890,8 +1039,16 @@ DetectionList ObjectDetector::postprocessYolo26(int64_t timestampUs, const tflit
             m_networkInputWidth,
             m_networkInputHeight,
             m_activeCrop,
+            m_letterboxPadX,
+            m_letterboxPadY,
             *m_config,
-            "YOLO26");
+            "YOLO26",
+            m_yoloScratch.bestRawI8,
+            m_yoloScratch.bestRawU8,
+            m_yoloScratch.bestCls,
+            m_yoloScratch.candidates,
+            m_yoloScratch.suppressed,
+            m_yoloScratch.enabledClasses);
     }
 
     const bool channelsFirst = (dims->data[1] == 6 && dims->data[2] > 6);
@@ -945,6 +1102,8 @@ DetectionList ObjectDetector::postprocessYolo26(int64_t timestampUs, const tflit
                 score,
                 timestampUs,
                 m_activeCrop,
+                m_letterboxPadX,
+                m_letterboxPadY,
                 *m_config))
         {
             result.push_back(std::move(det));
@@ -953,7 +1112,10 @@ DetectionList ObjectDetector::postprocessYolo26(int64_t timestampUs, const tflit
     return result;
 }
 
-DetectionList ObjectDetector::runImpl(const Frame& frame, bool* outBackpressureSkipped)
+DetectionList ObjectDetector::runImpl(
+    const Frame& frame,
+    RunStats* outStats,
+    const std::optional<NormalizedCropRoi>& cropRoi)
 {
     if (!m_config)
         throw InferenceError("Config is not set.");
@@ -965,20 +1127,37 @@ DetectionList ObjectDetector::runImpl(const Frame& frame, bool* outBackpressureS
     using namespace std::chrono;
     const auto startTime = high_resolution_clock::now();
 
-    auto interp = m_pipeline->checkout();
-    preprocessFrame(frame, interp.get());
-
     auto slot = InferenceScheduler::instance().acquire(
         m_config->accelerator, m_config->threadCount);
     if (!slot)
     {
-        if (outBackpressureSkipped)
-            *outBackpressureSkipped = true;
+        if (outStats)
+            outStats->backpressureSkipped = true;
         return {};
     }
+
+    auto interp = m_pipeline->checkout();
+    const auto preStart = high_resolution_clock::now();
+    preprocessFrame(frame, interp.get(), cropRoi);
+    const auto preEnd = high_resolution_clock::now();
+    if (outStats)
+    {
+        outStats->preprocessed = true;
+        outStats->cropped = !m_activeCrop.isFullFrame();
+        outStats->preprocessUs = duration_cast<microseconds>(preEnd - preStart).count();
+    }
+
+    const auto inferStart = high_resolution_clock::now();
     if (interp->Invoke() != kTfLiteOk)
         throw InferenceError("LiteRT Invoke() failed.");
+    const auto inferEnd = high_resolution_clock::now();
+    if (outStats)
+    {
+        outStats->inferred = true;
+        outStats->inferUs = duration_cast<microseconds>(inferEnd - inferStart).count();
+    }
 
+    const auto postStart = high_resolution_clock::now();
     DetectionList result;
     switch (m_config->modelType)
     {
@@ -987,19 +1166,33 @@ DetectionList ObjectDetector::runImpl(const Frame& frame, bool* outBackpressureS
         case ModelType::ssdliteMobiledet:
         case ModelType::ssdMobilenetV2:
             result = postprocessSsd(frame.timestampUs, interp.get());
+            if (outStats)
+                outStats->postprocessed = true;
             break;
         case ModelType::yolov8:
         case ModelType::yolov9:
             result = postprocessYolov8(frame.timestampUs, interp.get());
+            if (outStats)
+                outStats->postprocessed = true;
             break;
         case ModelType::yolo26:
             result = postprocessYolo26(frame.timestampUs, interp.get());
+            if (outStats)
+                outStats->postprocessed = true;
             break;
     }
+    if (outStats && outStats->postprocessed)
+    {
+        outStats->postprocessUs = duration_cast<microseconds>(
+            high_resolution_clock::now() - postStart).count();
+    }
 
-    const auto finishTime = high_resolution_clock::now();
-    const auto duration = duration_cast<milliseconds>(finishTime - startTime);
-    NX_OUTPUT << "Detection duration: " << duration.count() << " ms.";
+    if (ini().verboseDetectionLog)
+    {
+        const auto finishTime = high_resolution_clock::now();
+        const auto duration = duration_cast<milliseconds>(finishTime - startTime);
+        NX_OUTPUT << "Detection duration: " << duration.count() << " ms.";
+    }
 
     return result;
 }

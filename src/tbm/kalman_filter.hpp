@@ -152,7 +152,7 @@ public:
         P_ = nextP;
     }
 
-    inline void update(const Rect& r) {
+    inline void update(const Rect& r, float meas_noise_scale = 1.0f) {
         if (!initialized_) {
             init(r);
             return;
@@ -172,8 +172,9 @@ public:
 
         const float w = std::max(1.0f, x_[2]);
         const float h = std::max(1.0f, x_[3]);
-        const float rx = std::max(0.25f, detail::kStdWeightPos * w);
-        const float ry = std::max(0.25f, detail::kStdWeightPos * h);
+        const float noise_scale = std::max(1.0f, meas_noise_scale);
+        const float rx = std::max(0.25f, detail::kStdWeightPos * w) * noise_scale;
+        const float ry = std::max(0.25f, detail::kStdWeightPos * h) * noise_scale;
 
         std::array<float, 16> S{};
         for (int i = 0; i < 4; ++i) {

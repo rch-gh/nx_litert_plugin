@@ -107,6 +107,12 @@ public:
 
 class MatchTemplateDistance : public IDescriptorDistance {
 public:
+    struct DescriptorStats {
+        double sum = 0.0;
+        double norm = 0.0; ///< sqrt(sum((x - mean)^2))
+        int count = 0;
+    };
+
     MatchTemplateDistance(float scale = -1.0f, float offset = 1.0f)
         : scale_(scale), offset_(offset) {}
 
@@ -114,9 +120,9 @@ public:
     std::vector<float> compute(const std::vector<Mat>& descrs1,
                                const std::vector<Mat>& descrs2) override;
 
-    static double computeNorm(const Mat& descr);
-    float computeWithNorms(const Mat& descr1, double norm1,
-                           const Mat& descr2, double norm2) const;
+    static DescriptorStats computeStats(const Mat& descr);
+    float computeWithStats(const Mat& descr1, const DescriptorStats& s1,
+                           const Mat& descr2, const DescriptorStats& s2) const;
 
 private:
     float scale_;
@@ -159,8 +165,8 @@ public:
           lost(0),
           missed_inferences(0),
           last_seen_timestamp(!objs.empty() ? objs.back().timestamp : 0),
-          conf_sum(!objs.empty() && objs.back().confidence >= 0.0 ? objs.back().confidence : 0.0),
-          conf_count(!objs.empty() && objs.back().confidence >= 0.0 ? 1 : 0),
+          ema_conf(!objs.empty() && objs.back().confidence >= 0.0 ? objs.back().confidence : 0.0),
+          has_ema_conf(!objs.empty() && objs.back().confidence >= 0.0),
           length(1) {
         TBM_CHECK(!objs.empty());
         first_object = objs[0];
@@ -183,14 +189,20 @@ public:
     TrackedObjects objects;
     Rect predicted_rect;
     Mat descriptor_fast;
+    MatchTemplateDistance::DescriptorStats descriptor_stats;
+    bool has_descriptor_stats = false;
     std::array<uint8_t, 16> ema_chroma_hist{};
     bool has_ema_chroma = false;
     KalmanBoxFilter kf;
     size_t lost;
     size_t missed_inferences;
     uint64_t last_seen_timestamp;
-    double conf_sum;
-    size_t conf_count;
+    double ema_conf;
+    bool has_ema_conf;
+    // OC-SORT observation history (last real, non-predicted observation prior to objects.back()).
+    Rect prev_obs_rect;
+    uint64_t prev_obs_timestamp = 0;
+    bool has_prev_obs = false;
     TrackedObject first_object;
     size_t length;
 };

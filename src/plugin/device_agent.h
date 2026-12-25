@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -71,6 +72,10 @@ public:
             int64_t retiredAtUs = 0;
             std::string objectTypeId;
             Rect lastBox = {{0.0F, 0.0F}, {0.0F, 0.0F}};
+            uint8_t domR = 0;
+            uint8_t domG = 0;
+            uint8_t domB = 0;
+            bool hasDomColor = false;
         };
 
         std::unordered_map<nx::sdk::Uuid, TrackVisualInfo, UuidHash> infoByTrack;
@@ -115,6 +120,10 @@ public:
                                 nowUs,
                                 infoIt->second.objectTypeId,
                                 infoIt->second.lastBox,
+                                infoIt->second.domR,
+                                infoIt->second.domG,
+                                infoIt->second.domB,
+                                infoIt->second.hasDomColor,
                             });
                         }
                         infoByTrack.erase(infoIt);
@@ -154,61 +163,79 @@ private:
         none,
         fpsCap,
         backoff,
-        noMotion,
+        noLumaMotion,
         identicalMask,
     };
 
     struct TelemetryStats
     {
+        int64_t framesOffered = 0;
         int64_t framesReceived = 0;
+        int64_t framesPreprocessed = 0;
         int64_t inferencesRun = 0;
+        int64_t inferredFull = 0;
+        int64_t inferredCropped = 0;
+        int64_t framesPostprocessed = 0;
+        int64_t totalPreprocessUs = 0;
+        int64_t maxPreprocessUs = 0;
         int64_t totalInferenceUs = 0;
         int64_t maxInferenceUs = 0;
+        int64_t totalPostprocessUs = 0;
+        int64_t maxPostprocessUs = 0;
         int64_t totalLagUs = 0;
         int64_t maxLagUs = 0;
         size_t lastQueueDepth = 0;
+        int64_t skippedIdleCopy = 0;
+        int64_t droppedQueueStale = 0;
         int64_t skippedFpsCap = 0;
         int64_t skippedBackoff = 0;
-        int64_t skippedNoMotion = 0;
+        int64_t skippedNoLumaMotion = 0;
         int64_t skippedIdenticalMask = 0;
         int64_t skippedBackpressure = 0;
         std::chrono::steady_clock::time_point lastReportTime{};
 
         void reset(std::chrono::steady_clock::time_point now = {}) noexcept
         {
+            framesOffered = 0;
             framesReceived = 0;
+            framesPreprocessed = 0;
             inferencesRun = 0;
+            inferredFull = 0;
+            inferredCropped = 0;
+            framesPostprocessed = 0;
+            totalPreprocessUs = 0;
+            maxPreprocessUs = 0;
             totalInferenceUs = 0;
             maxInferenceUs = 0;
+            totalPostprocessUs = 0;
+            maxPostprocessUs = 0;
             totalLagUs = 0;
             maxLagUs = 0;
             lastQueueDepth = 0;
+            skippedIdleCopy = 0;
+            droppedQueueStale = 0;
             skippedFpsCap = 0;
             skippedBackoff = 0;
-            skippedNoMotion = 0;
+            skippedNoLumaMotion = 0;
             skippedIdenticalMask = 0;
             skippedBackpressure = 0;
             lastReportTime = now;
         }
     };
 
-    struct PendingMotionPacket
-    {
-        int64_t timestampUs = 0;
-        bool isEmpty = false;
-        bool isFallback = false;
-        float motionPct = 0.0F;
-        std::vector<uint8_t> motionMask;
-    };
-
     bool needToDetectObjects(
         int64_t frameTimestampUs,
-        const PendingMotionPacket* motionPacket,
-        bool hasSeenMotionMetadata,
-        int64_t latestMotionTimestampUs,
+        const Frame& frame,
         std::vector<uint8_t>* outMotionMask = nullptr,
+        std::optional<NormalizedCropRoi>* outMotionBounds = nullptr,
         bool* outResetMotionHistory = nullptr,
-        SkipReason* outSkipReason = nullptr) const noexcept;
+        SkipReason* outSkipReason = nullptr) noexcept;
+
+    float computeLumaMotion(
+        const Frame& frame,
+        const std::optional<NormalizedCropRoi>& roiFilter,
+        std::vector<uint8_t>* outMask = nullptr,
+        std::optional<NormalizedCropRoi>* outBounds = nullptr) noexcept;
 
     void reportTelemetryIfDue() noexcept;
     void reportCriticalError(const std::string& caption, const std::string& description) noexcept;
@@ -235,15 +262,8 @@ private:
         std::chrono::steady_clock::time_point enqueuedAt{};
     };
 
-    void recordMotionMetadataLocked(const sdk::analytics::IUncompressedVideoFrame* nxFrame) noexcept;
     void bufferFrameLocked(const sdk::analytics::IUncompressedVideoFrame* nxFrame, int64_t frameIndex) noexcept;
-    std::optional<PendingMotionPacket> findMotionForFrameLocked(int64_t frameTimestampUs) noexcept;
-    bool isFrontFrameReadyLocked(std::chrono::steady_clock::time_point now) const noexcept;
-    void processBufferedFrame(
-        BufferedYuvFrame& buffered,
-        const PendingMotionPacket* motionPacket,
-        bool hasSeenMotionMetadata,
-        int64_t latestMotionTimestampUs) noexcept;
+    void processBufferedFrame(BufferedYuvFrame& buffered) noexcept;
     void applyPendingConfig(
         const std::shared_ptr<const Config>& newConfig,
         const std::optional<NormalizedCropRoi>& newRoiBounds,
@@ -270,6 +290,7 @@ private:
     std::atomic<bool> m_terminated{false};
     std::atomic<bool> m_activeForProcessing{false};
     std::atomic<bool> m_hasActiveTracks{false};
+    std::atomic<bool> m_backoffActive{false};
     std::atomic<int64_t> m_nextInferenceTsAtomic{0};
     int64_t m_lastEnqueuedTimestampUs = 0;
     std::atomic<int> m_activeModelType{-1};
@@ -278,16 +299,10 @@ private:
     std::atomic<bool> m_terminatedPrevious{false};
     std::atomic<bool> m_loggedFirstFrame{false};
     std::atomic<bool> m_loggedFirstActiveFrame{false};
-    bool m_loggedMotionLag = false;
-    bool m_hasSeenMotionMetadata = false;
-    int64_t m_latestMotionTimestampUs = 0;
     int64_t m_newestFrameTimestampUs = 0;
     int64_t m_nextEnqueueFrameIndex = 0;
-    std::optional<NormalizedCropRoi> m_queueConfiguredRoiBounds;
     std::deque<BufferedYuvFrame> m_frameBuffer;
     std::vector<BufferedYuvFrame> m_recycledFrameBuffers;
-    std::deque<PendingMotionPacket> m_pendingMotion;
-    std::optional<PendingMotionPacket> m_latestMotionPacket;
     float m_fps = 30.0F;
     int m_detectionFrequencyFps = 5;
     int64_t m_nextInferenceTimestampUs = 0;
@@ -295,12 +310,22 @@ private:
     int m_emptyDetectionStreak = 0;
     std::vector<uint8_t> m_currentMotionMask;
     std::vector<uint8_t> m_previousMotionMask;
+    static constexpr int kLumaGridW = 64;
+    static constexpr int kLumaGridH = 36;
+    std::array<uint8_t, kLumaGridW * kLumaGridH> m_prevLumaSample{};
+    std::array<uint8_t, kLumaGridW * kLumaGridH> m_curLumaSample{};
+    bool m_hasPrevLumaSample = false;
+    int m_prevLumaFrameW = 0;
+    int m_prevLumaFrameH = 0;
     std::optional<NormalizedCropRoi> m_configuredRoiBounds;
     std::optional<int64_t> m_lastFrameTimestampUs;
     int64_t m_fpsChangeTimestampUs = 0;
     uint64_t m_cameraPhaseHash = 0;
     uint64_t m_engineSettingsGeneration = 0;
     std::string m_edgeTpuDeviceInfo;
+    int64_t m_queueFramesOffered = 0;
+    int64_t m_queueSkippedIdleCopy = 0;
+    int64_t m_queueDroppedStale = 0;
     TelemetryStats m_telemetry;
     TrackColorAssigner m_trackColorAssigner;
     std::thread m_workerThread;

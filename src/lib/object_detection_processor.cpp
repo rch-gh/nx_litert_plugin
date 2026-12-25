@@ -36,7 +36,8 @@ ObjectDetectionProcessor::ObjectDetectionProcessor(
 
 ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
     const Frame& frame,
-    bool needToDetectObjects)
+    bool needToDetectObjects,
+    const std::optional<NormalizedCropRoi>& cropRoi)
 {
     if (m_terminated || !m_config || m_config->modelType == ModelType::none)
         return {};
@@ -46,12 +47,12 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
     reinitializeObjectTrackerOnFrameSizeChanges(frame);
 
     DetectionList detections;
-    bool backpressureSkipped = false;
+    ObjectDetector::RunStats detectorStats;
     if (needToDetectObjects)
     {
         try
         {
-            detections = m_objectDetector->run(frame, &backpressureSkipped);
+            detections = m_objectDetector->run(frame, &detectorStats, cropRoi);
         }
         catch (const ObjectDetectionError& e)
         {
@@ -60,13 +61,33 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
         }
     }
 
-    if (detections.empty() && !m_personTracker->hasActiveTracks())
-        return {{}, {}, {}, {}, backpressureSkipped};
+    if (detections.empty() &&
+        (!m_personTracker->hasActiveTracks() ||
+         (!needToDetectObjects && m_personTracker->areAllTracksStationary())))
+    {
+        DetectionList cached;
+        if (!needToDetectObjects && m_personTracker->hasActiveTracks())
+            cached = m_personTracker->cachedDetections();
+        return {
+            {},
+            std::move(cached),
+            {},
+            {},
+            detectorStats.backpressureSkipped,
+            detectorStats.preprocessed,
+            detectorStats.inferred,
+            detectorStats.postprocessed,
+            detectorStats.cropped,
+            detectorStats.preprocessUs,
+            detectorStats.inferUs,
+            detectorStats.postprocessUs,
+        };
+    }
 
     PersonTracker::Result trackerResult;
     try
     {
-        const bool hasDetections = needToDetectObjects && !backpressureSkipped;
+        const bool hasDetections = needToDetectObjects && !detectorStats.backpressureSkipped;
         trackerResult = m_personTracker->run(frame, detections, hasDetections);
     }
     catch (const ObjectTrackingError& e)
@@ -94,7 +115,14 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
         trackerResult.detections,
         trackerResult.events,
         roiEvents,
-        backpressureSkipped,
+        detectorStats.backpressureSkipped,
+        detectorStats.preprocessed,
+        detectorStats.inferred,
+        detectorStats.postprocessed,
+        detectorStats.cropped,
+        detectorStats.preprocessUs,
+        detectorStats.inferUs,
+        detectorStats.postprocessUs,
     };
 }
 

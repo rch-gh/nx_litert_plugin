@@ -296,26 +296,30 @@ nx::kit::Json Engine::deviceAgentSettingsModelJson(bool showEdgeTpuPerformance) 
         { "caption", "Motion Gating" },
         { "items", Json::array {
             Json::object {
-                { "type", "SpinBox" },
+                { "type", "DoubleSpinBox" },
                 { "caption", "Min Motion Threshold (%)" },
                 { "description",
-                  "Minimum percentage of motion grid cells required to trigger inference. "
-                  "Helps ignore minor background noise."},
+                  "Minimum percentage of luma motion grid cells required to trigger inference. "
+                  "Set to 0 to disable motion gating, or use values like 0.2–0.5% for distant/small objects."},
                 { "name", "minMotionPercentage" },
-                { "defaultValue", (int) D::kMinMotionPercentage },
-                { "minValue", 0 },
-                { "maxValue", 100 },
+                { "defaultValue", (double) D::kMinMotionPercentage },
+                { "minValue", 0.0 },
+                { "maxValue", 100.0 },
+                { "decimals", 1 },
+                { "step", 0.1 },
             },
             Json::object {
-                { "type", "SpinBox" },
+                { "type", "DoubleSpinBox" },
                 { "caption", "Max Motion Threshold (%)" },
                 { "description",
-                  "Maximum percentage of motion grid cells allowed to trigger inference. "
+                  "Maximum percentage of luma motion grid cells allowed to trigger inference. "
                   "Helps ignore scene-wide motion such as rain, snow, or lighting shifts."},
                 { "name", "maxMotionPercentage" },
-                { "defaultValue", (int) D::kMaxMotionPercentage },
-                { "minValue", 1 },
-                { "maxValue", 100 },
+                { "defaultValue", (double) D::kMaxMotionPercentage },
+                { "minValue", 0.1 },
+                { "maxValue", 100.0 },
+                { "decimals", 1 },
+                { "step", 0.1 },
             },
             Json::object {
                 { "type", "CheckBox" },
@@ -723,7 +727,7 @@ protected:
             { "description",
                 "This is an open-source plugin demonstrating people, vehicle, and animal detection "
                 "and tracking using LiteRT and libyuv." },
-            { "version", "1.1.0" },
+            { "version", "1.2.0" },
             { "vendor", "Open Source" },
             { "engineSettingsModel", Json::object {
                 { "type", "Settings" },

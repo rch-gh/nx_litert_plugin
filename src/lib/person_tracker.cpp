@@ -96,6 +96,57 @@ bool PersonTracker::hasActiveTracks() const
     return !m_tracks.empty() || (m_tracker && !m_tracker->tracks().empty());
 }
 
+bool PersonTracker::areAllTracksStationary() const noexcept
+{
+    if (m_tracks.empty())
+        return false;
+    for (const auto& pair : m_tracks)
+    {
+        if (!pair.second || !pair.second->isStationary())
+            return false;
+    }
+    return true;
+}
+
+DetectionList PersonTracker::cachedDetections() const
+{
+    DetectionList result;
+    result.reserve(m_tracks.size());
+    for (const auto& pair : m_tracks)
+    {
+        const TrackPtr& track = pair.second;
+        if (!track || track->detections.empty())
+            continue;
+        const auto& det = track->detections.back();
+        if (!det)
+            continue;
+        if (m_config && m_config->ignoreStationaryObjects && det->isStationary)
+            continue;
+        result.push_back(std::make_shared<Detection>(*det));
+    }
+    return result;
+}
+
+std::optional<NormalizedCropRoi> PersonTracker::activeTracksBounds() const noexcept
+{
+    NormalizedCropRoi bounds{1.0F, 1.0F, 0.0F, 0.0F};
+    bool any = false;
+    for (const auto& pair : m_tracks)
+    {
+        if (!pair.second || pair.second->detections.empty())
+            continue;
+        const auto& box = pair.second->detections.back()->boundingBox;
+        bounds.xMin = std::min(bounds.xMin, std::clamp(box.min_corner().x(), 0.0F, 1.0F));
+        bounds.yMin = std::min(bounds.yMin, std::clamp(box.min_corner().y(), 0.0F, 1.0F));
+        bounds.xMax = std::max(bounds.xMax, std::clamp(box.max_corner().x(), 0.0F, 1.0F));
+        bounds.yMax = std::max(bounds.yMax, std::clamp(box.max_corner().y(), 0.0F, 1.0F));
+        any = true;
+    }
+    if (!any || bounds.xMax <= bounds.xMin || bounds.yMax <= bounds.yMin)
+        return std::nullopt;
+    return bounds;
+}
+
 void PersonTracker::advanceMissedFrames(size_t missedFrames)
 {
     if (m_tracker && missedFrames > 0)
@@ -396,11 +447,14 @@ EventList PersonTracker::generateEvents()
         }
         else if (track->status() == Status::finished)
         {
-            const auto event = std::make_shared<PersonLost>(PersonLost{
-                track->detections[track->detections.size() - 1]->timestampUs,
-                track->id(),
-            });
-            result.push_back(event);
+            if (track->isConfirmed())
+            {
+                const auto event = std::make_shared<PersonLost>(PersonLost{
+                    track->detections[track->detections.size() - 1]->timestampUs,
+                    track->id(),
+                });
+                result.push_back(event);
+            }
         }
         else
         {

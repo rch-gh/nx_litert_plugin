@@ -2,8 +2,10 @@
 
 #pragma once
 
+#include <deque>
 #include <map>
 #include <memory>
+#include <utility>
 #include <vector>
 
 #include <optional>
@@ -38,9 +40,10 @@ public:
         int64_t stationaryDurationUs = 10000000LL);
     bool consumeStoppedEvent();
     bool isStationary() const { return m_isStationary; }
+    bool isConfirmed() const { return m_confirmed; }
 
 public:
-    DetectionList detections;
+    std::deque<DetectionPtr> detections;
 
 private:
     const nx::sdk::Uuid m_id;
@@ -55,6 +58,11 @@ private:
     bool m_isStationary = false;
     bool m_stoppedEventPending = false;
     bool m_stoppedEventEmitted = false;
+    int m_hitCount = 0;
+    bool m_confirmed = false;
+    std::vector<std::pair<int, float>> m_classScoreHist;
+    int m_dominantClassId = -1;
+    float m_dominantClassScore = -1.0F;
 };
 
 using TrackPtr = std::shared_ptr<Track>;
