@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include <nx/sdk/helpers/uuid_helper.h>
 #include <nx/sdk/uuid.h>
 
 #include "geometry.h"
@@ -21,6 +22,7 @@ struct Event
     virtual std::string caption() const = 0;
     virtual std::string description() const { return ""; }
     virtual std::string type() const = 0;
+    virtual std::string key() const { return ""; }
 
     inline static const std::string kTypePrefix = "nx.nx_litert_plugin.";
 
@@ -52,6 +54,7 @@ struct PeopleDetected: public Event
     }
 
     virtual std::string type() const override { return kType; }
+    virtual std::string key() const override { return "peopleDetected"; }
 
     inline static const std::string kName = "People Detected";
     inline static const std::string kType = kTypePrefix + "peopleDetected";
@@ -93,8 +96,17 @@ struct StoppedObject: public PersonEvent
 {
     using PersonEvent::PersonEvent;
 
-    virtual std::string caption() const override { return kName; }
+    virtual std::string caption() const override
+    {
+        return kName + (isActive ? " (start)" : " (finish)");
+    }
     virtual std::string type() const override { return kType; }
+    virtual std::string key() const override
+    {
+        return trackId.isNull()
+            ? ""
+            : "stopped_" + nx::sdk::UuidHelper::toStdString(trackId);
+    }
 
     inline static const std::string kName = "Stopped / Abandoned Object";
     inline static const std::string kType = kTypePrefix + "stoppedObject";
@@ -111,7 +123,7 @@ struct LineCrossed: public RoiEvent
         RoiLinePtr roiLine,
         bool isActive = true)
         :
-        RoiEvent(timestampUs, trackId, true),
+        RoiEvent(timestampUs, trackId, isActive),
         direction(direction),
         roiLine(roiLine)
     {
@@ -145,7 +157,7 @@ struct AreaMonitoringEvent: public RoiEvent
         RoiAreaPtr roiArea,
         bool isActive = true)
         :
-        RoiEvent(timestampUs, trackId, true),
+        RoiEvent(timestampUs, trackId, isActive),
         roiArea(roiArea)
     {
     }
@@ -245,6 +257,7 @@ struct Loitering: public Event
     }
 
     virtual std::string type() const override { return kType; }
+    virtual std::string key() const override { return "loiteringDetected"; }
 
     inline static const std::string kName = "Loitering";
     inline static const std::string kType = kTypePrefix + "loiteringDetected";

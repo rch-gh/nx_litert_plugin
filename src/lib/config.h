@@ -33,11 +33,12 @@ struct Config
 {
     struct Default
     {
-        static constexpr float kMinDetectionConfidence = 0.55F;
-        static constexpr float kMinAnimalConfidence = 0.40F;
+        static constexpr float kMinDetectionConfidence = 0.60F;
+        static constexpr float kMinAnimalConfidence = 0.60F;
         static constexpr int kThreadCount = 0; //< Zero means using all logical CPU cores.
         static constexpr int kDetectionFrequencyFps = 5;
-        static constexpr float kMinMotionPercentage = 1.0F;
+        static constexpr bool kAdaptiveFps = true;
+        static constexpr float kMinMotionPercentage = 0.5F;
         static constexpr float kMaxMotionPercentage = 80.0F;
         static constexpr std::chrono::seconds kMinIntervalBetweenTracks = 5s;
         static constexpr ModelType kModelType = ModelType::none;
@@ -53,13 +54,15 @@ struct Config
         static constexpr float kMaxObjectHeight = 1.0F;
         static constexpr bool kIgnoreStationaryObjects = false;
         static constexpr std::chrono::seconds kStationaryDuration = 10s;
-        static constexpr float kBoxSmoothingFactor = 0.15F;
+        static constexpr float kBoxSmoothingFactor = 0.45F;
         static constexpr int kTelemetryIntervalSec = 60;
+        static constexpr bool kInlineThumbnails = false;
     };
 
     float minDetectionConfidence = Default::kMinDetectionConfidence;
     int threadCount = Default::kThreadCount;
     int maxInferenceFps = Default::kDetectionFrequencyFps;
+    bool adaptiveFps = Default::kAdaptiveFps;
     float minMotionPercentage = Default::kMinMotionPercentage;
     float maxMotionPercentage = Default::kMaxMotionPercentage;
     bool detectOnlyInRois = false;
@@ -87,6 +90,7 @@ struct Config
     std::chrono::seconds stationaryDuration = Default::kStationaryDuration;
     float boxSmoothingFactor = Default::kBoxSmoothingFactor;
     int telemetryIntervalSec = Default::kTelemetryIntervalSec;
+    bool inlineThumbnails = Default::kInlineThumbnails;
 
     inline int minFrameCountIntervalBetweenTracks() const
     {

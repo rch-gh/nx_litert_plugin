@@ -51,7 +51,8 @@ public:
     DetectionList run(
         const Frame& frame,
         RunStats* outStats = nullptr,
-        const std::optional<NormalizedCropRoi>& cropRoi = std::nullopt);
+        const std::optional<NormalizedCropRoi>& cropRoi = std::nullopt,
+        int priority = 0);
 
 protected:
     virtual std::filesystem::path resolveModelPath() const override;
@@ -71,7 +72,8 @@ private:
     DetectionList runImpl(
         const Frame& frame,
         RunStats* outStats,
-        const std::optional<NormalizedCropRoi>& cropRoi);
+        const std::optional<NormalizedCropRoi>& cropRoi,
+        int priority);
     void preprocessFrame(
         const Frame& frame,
         tflite::Interpreter* interpreter,

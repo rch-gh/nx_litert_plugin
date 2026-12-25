@@ -58,6 +58,7 @@ DetectionInternalPtr convertTrackedObjectToDetection(
     detection->hasDominantColor = trackedDetection.has_dom_color;
     detection->isLowConfidence = trackedDetection.is_low_conf;
     detection->isPredicted = trackedDetection.is_predicted;
+    detection->hasLocalMotion = trackedDetection.has_local_motion;
     return std::make_shared<DetectionInternal>(DetectionInternal{
         detection,
         /*cvTrackId*/ trackedDetection.object_id,
@@ -100,6 +101,9 @@ TrackedObjects convertDetectionsToTrackedObjects(
             /*object_id*/ -1, //< Placeholder, to be filled in PersonTracker::process().
             /*class_id*/ detection->classId);
         obj.is_low_conf = detection->isLowConfidence;
+        obj.has_local_motion = detection->hasLocalMotion;
+        if (!detection->reidEmbedding.empty())
+            obj.reid_embedding = detection->reidEmbedding;
 
         if (!detection->isLowConfidence &&
             frame.uData && frame.vData && frame.uStride > 0 && frame.vStride > 0 &&
@@ -134,8 +138,54 @@ TrackedObjects convertDetectionsToTrackedObjects(
                 obj.has_chroma = true;
             }
 
-            if (frame.yData && frame.yStride > 0)
+            if (frame.yData && frame.uData && frame.vData && frame.yStride > 0 && frame.uStride > 0 && frame.vStride > 0)
             {
+                auto yuvToRgb = [](int yVal, int uVal, int vVal, int& r, int& g, int& b) {
+                    const int c = std::max(0, yVal - 16);
+                    const int u = uVal - 128;
+                    const int v = vVal - 128;
+                    r = std::clamp((298 * c + 409 * v + 128) >> 8, 0, 255);
+                    g = std::clamp((298 * c - 100 * u - 208 * v + 128) >> 8, 0, 255);
+                    b = std::clamp((298 * c + 516 * u + 128) >> 8, 0, 255);
+                };
+
+                // 1) Sample surrounding border ring immediately outside tbmRect to model background.
+                uint32_t bgCount[64] = {};
+                uint32_t bgTotal = 0;
+                const int bgPadX = std::max(4, tbmRect.width / 5);
+                const int bgPadY = std::max(4, tbmRect.height / 5);
+                const int ox1 = std::clamp(tbmRect.x - bgPadX, 0, frame.width - 1);
+                const int oy1 = std::clamp(tbmRect.y - bgPadY, 0, frame.height - 1);
+                const int ox2 = std::clamp(tbmRect.x + tbmRect.width + bgPadX, ox1 + 1, frame.width);
+                const int oy2 = std::clamp(tbmRect.y + tbmRect.height + bgPadY, oy1 + 1, frame.height);
+                const int oStepX = std::max(1, (ox2 - ox1) / 12);
+                const int oStepY = std::max(1, (oy2 - oy1) / 12);
+                const int bx1 = tbmRect.x;
+                const int by1 = tbmRect.y;
+                const int bx2 = tbmRect.x + tbmRect.width;
+                const int by2 = tbmRect.y + tbmRect.height;
+
+                for (int y = oy1; y < oy2; y += oStepY)
+                {
+                    const uint8_t* yRow = frame.yData + static_cast<size_t>(y) * frame.yStride;
+                    const uint8_t* uRow = frame.uData + static_cast<size_t>(y >> 1) * frame.uStride;
+                    const uint8_t* vRow = frame.vData + static_cast<size_t>(y >> 1) * frame.vStride;
+                    const bool inBoxY = (y >= by1 && y < by2);
+                    for (int x = ox1; x < ox2; x += oStepX)
+                    {
+                        if (inBoxY && x >= bx1 && x < bx2)
+                            continue;
+                        int r = 0, g = 0, b = 0;
+                        yuvToRgb(yRow[x], uRow[x >> 1], vRow[x >> 1], r, g, b);
+                        const size_t bin = ((static_cast<size_t>(r) >> 6) << 4) |
+                                           ((static_cast<size_t>(g) >> 6) << 2) |
+                                           (static_cast<size_t>(b) >> 6);
+                        ++bgCount[bin];
+                        ++bgTotal;
+                    }
+                }
+
+                // 2) Sample inner 60% of the box with center tent weighting (no saturation bias).
                 const int padX = tbmRect.width / 5;
                 const int padY = tbmRect.height / 5;
                 const int cx1 = std::clamp(tbmRect.x + padX, 0, frame.width - 1);
@@ -144,8 +194,12 @@ TrackedObjects convertDetectionsToTrackedObjects(
                 const int cy2 = std::clamp(tbmRect.y + tbmRect.height - padY, cy1 + 1, frame.height);
                 const int cStepX = std::max(1, (cx2 - cx1) / 8);
                 const int cStepY = std::max(1, (cy2 - cy1) / 8);
+                const float midX = 0.5F * static_cast<float>(cx1 + cx2);
+                const float midY = 0.5F * static_cast<float>(cy1 + cy2);
+                const float halfW = std::max(1.0F, 0.5F * static_cast<float>(cx2 - cx1));
+                const float halfH = std::max(1.0F, 0.5F * static_cast<float>(cy2 - cy1));
 
-                uint64_t binScore[64] = {};
+                float binScore[64] = {};
                 uint64_t binSumR[64] = {};
                 uint64_t binSumG[64] = {};
                 uint64_t binSumB[64] = {};
@@ -156,19 +210,13 @@ TrackedObjects convertDetectionsToTrackedObjects(
                     const uint8_t* yRow = frame.yData + static_cast<size_t>(y) * frame.yStride;
                     const uint8_t* uRow = frame.uData + static_cast<size_t>(y >> 1) * frame.uStride;
                     const uint8_t* vRow = frame.vData + static_cast<size_t>(y >> 1) * frame.vStride;
+                    const float wy = std::max(0.15F, 1.0F - std::abs(static_cast<float>(y) - midY) / halfH);
                     for (int x = cx1; x < cx2; x += cStepX)
                     {
-                        const int Y = static_cast<int>(yRow[x]) - 16;
-                        const int U = static_cast<int>(uRow[x >> 1]) - 128;
-                        const int V = static_cast<int>(vRow[x >> 1]) - 128;
-                        const int c = std::max(0, Y);
-                        const int r = std::clamp((298 * c + 409 * V + 128) >> 8, 0, 255);
-                        const int g = std::clamp((298 * c - 100 * U - 208 * V + 128) >> 8, 0, 255);
-                        const int b = std::clamp((298 * c + 516 * U + 128) >> 8, 0, 255);
-
-                        const int maxCh = std::max({r, g, b});
-                        const int minCh = std::min({r, g, b});
-                        const uint64_t weight = (maxCh - minCh > 28) ? 3ULL : 1ULL;
+                        int r = 0, g = 0, b = 0;
+                        yuvToRgb(yRow[x], uRow[x >> 1], vRow[x >> 1], r, g, b);
+                        const float wx = std::max(0.15F, 1.0F - std::abs(static_cast<float>(x) - midX) / halfW);
+                        const float weight = wx * wy;
 
                         const size_t bin = ((static_cast<size_t>(r) >> 6) << 4) |
                                            ((static_cast<size_t>(g) >> 6) << 2) |
@@ -181,43 +229,42 @@ TrackedObjects convertDetectionsToTrackedObjects(
                     }
                 }
 
+                // 3) Down-weight bins heavily present in the surrounding background ring.
                 size_t bestBin = 0;
-                uint64_t bestScore = 0;
+                float bestScore = 0.0F;
+                size_t fallbackBin = 0;
+                float fallbackScore = 0.0F;
+                const float invBgTotal = bgTotal > 0 ? (1.0F / static_cast<float>(bgTotal)) : 0.0F;
                 for (size_t b = 0; b < 64; ++b)
                 {
-                    if (binScore[b] > bestScore)
+                    if (binScore[b] <= 0.0F)
+                        continue;
+                    if (binScore[b] > fallbackScore)
                     {
-                        bestScore = binScore[b];
+                        fallbackScore = binScore[b];
+                        fallbackBin = b;
+                    }
+                    const float bgFrac = static_cast<float>(bgCount[b]) * invBgTotal;
+                    const float fgScore = binScore[b] * std::max(0.0F, 1.0F - 1.5F * bgFrac);
+                    if (fgScore > bestScore)
+                    {
+                        bestScore = fgScore;
                         bestBin = b;
                     }
                 }
 
-                if (bestScore > 0 && binCount[bestBin] > 0)
+                if (bestScore <= 0.0F && fallbackScore > 0.0F)
                 {
-                    int avgR = static_cast<int>(binSumR[bestBin] / binCount[bestBin]);
-                    int avgG = static_cast<int>(binSumG[bestBin] / binCount[bestBin]);
-                    int avgB = static_cast<int>(binSumB[bestBin] / binCount[bestBin]);
-                    const int minRgb = std::min({avgR, avgG, avgB});
-                    const int maxRgb = std::max({avgR, avgG, avgB});
-                    if (maxRgb - minRgb > 15)
-                    {
-                        const int lift = minRgb / 2;
-                        avgR -= lift;
-                        avgG -= lift;
-                        avgB -= lift;
-                    }
-                    const int boostedMax = std::max({avgR, avgG, avgB});
-                    constexpr int kTargetBrightness = 250;
-                    if (boostedMax <= 0)
-                    {
-                        avgR = avgG = avgB = kTargetBrightness;
-                    }
-                    else
-                    {
-                        avgR = std::clamp((avgR * kTargetBrightness) / boostedMax, 0, 255);
-                        avgG = std::clamp((avgG * kTargetBrightness) / boostedMax, 0, 255);
-                        avgB = std::clamp((avgB * kTargetBrightness) / boostedMax, 0, 255);
-                    }
+                    bestBin = fallbackBin;
+                    bestScore = fallbackScore;
+                }
+
+                if (bestScore > 0.0F && binCount[bestBin] > 0)
+                {
+                    // Preserve true RGB so dark, brown, gray, and white objects classify accurately.
+                    const int avgR = std::clamp(static_cast<int>(binSumR[bestBin] / binCount[bestBin]), 0, 255);
+                    const int avgG = std::clamp(static_cast<int>(binSumG[bestBin] / binCount[bestBin]), 0, 255);
+                    const int avgB = std::clamp(static_cast<int>(binSumB[bestBin] / binCount[bestBin]), 0, 255);
                     obj.dom_r = static_cast<uint8_t>(avgR);
                     obj.dom_g = static_cast<uint8_t>(avgG);
                     obj.dom_b = static_cast<uint8_t>(avgB);

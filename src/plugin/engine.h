@@ -30,6 +30,10 @@ public:
     {
         return m_globalEnabled.load(std::memory_order_relaxed);
     }
+    bool isDiagnosticEventsEnabled() const noexcept
+    {
+        return m_diagnosticEventsEnabled.load(std::memory_order_relaxed);
+    }
     int threadCount() const noexcept
     {
         return m_threadCount.load(std::memory_order_relaxed);
@@ -62,6 +66,7 @@ private:
     std::filesystem::path m_pluginHomeDir; /**< Can be empty. */
     nx::sdk::analytics::Integration* const m_integration;
     std::atomic<bool> m_globalEnabled{true};
+    std::atomic<bool> m_diagnosticEventsEnabled{true};
     std::atomic<int> m_threadCount{0};
     std::atomic<int> m_telemetryIntervalSec{60};
     mutable std::mutex m_settingsMutex;

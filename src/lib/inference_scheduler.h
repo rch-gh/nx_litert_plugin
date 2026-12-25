@@ -74,11 +74,12 @@ public:
     ScopedSlot acquire(
         Accelerator accelerator,
         int perCameraThreadCount,
+        int priority = 0,
         std::chrono::milliseconds maxWait = kDefaultMaxWait)
     {
         if (accelerator == Accelerator::edgetpu)
         {
-            return m_edgeTpuGate.acquire(1, maxWait)
+            return m_edgeTpuGate.acquire(1, priority, maxWait)
                 ? ScopedSlot(&m_edgeTpuGate)
                 : ScopedSlot();
         }
@@ -90,7 +91,7 @@ public:
         const size_t maxConcurrentCpu = static_cast<size_t>(
             std::max(1, totalCores / std::max(1, threadsPerJob)));
 
-        return m_cpuGate.acquire(maxConcurrentCpu, maxWait)
+        return m_cpuGate.acquire(maxConcurrentCpu, priority, maxWait)
             ? ScopedSlot(&m_cpuGate)
             : ScopedSlot();
     }
@@ -98,36 +99,76 @@ public:
 private:
     struct ScopedSlot::QueueGate
     {
+        struct Waiter
+        {
+            uint64_t id = 0;
+            int priority = 0;
+            std::chrono::steady_clock::time_point enqueuedAt{};
+        };
+
         std::mutex mutex;
         std::condition_variable cv;
         uint64_t nextId = 0;
-        std::deque<uint64_t> waiters;
+        std::deque<Waiter> waiters;
         size_t activeCount = 0;
 
-        bool acquire(size_t maxConcurrent, std::chrono::milliseconds maxWait)
+        bool isNextWaiter(uint64_t id, std::chrono::steady_clock::time_point now,
+            std::chrono::milliseconds agingThreshold) const noexcept
+        {
+            if (waiters.empty())
+                return false;
+
+            const Waiter* best = &waiters.front();
+            auto effPrio = [&](const Waiter& w) -> int {
+                const bool aged = agingThreshold.count() > 0 &&
+                    (now - w.enqueuedAt) >= agingThreshold;
+                return w.priority + (aged ? 2 : 0);
+            };
+            int bestPrio = effPrio(*best);
+
+            for (size_t i = 1; i < waiters.size(); ++i)
+            {
+                const Waiter& w = waiters[i];
+                const int p = effPrio(w);
+                if (p > bestPrio || (p == bestPrio && w.id < best->id))
+                {
+                    best = &w;
+                    bestPrio = p;
+                }
+            }
+            return best->id == id;
+        }
+
+        bool acquire(size_t maxConcurrent, int priority, std::chrono::milliseconds maxWait)
         {
             std::unique_lock<std::mutex> lock(mutex);
             const uint64_t id = nextId++;
-            waiters.push_back(id);
+            const auto enqueuedAt = std::chrono::steady_clock::now();
+            const auto agingThreshold = std::chrono::milliseconds(
+                maxWait.count() > 0 ? std::max<int64_t>(1, maxWait.count() / 2) : 25);
+            waiters.push_back(Waiter{id, priority, enqueuedAt});
 
             auto ready = [&] {
-                return !waiters.empty() && waiters.front() == id && activeCount < maxConcurrent;
+                return activeCount < maxConcurrent &&
+                    isNextWaiter(id, std::chrono::steady_clock::now(), agingThreshold);
             };
 
             const bool ok = (maxWait.count() <= 0)
                 ? (cv.wait(lock, ready), true)
                 : cv.wait_for(lock, maxWait, ready);
 
+            auto it = std::find_if(waiters.begin(), waiters.end(),
+                [id](const Waiter& w) { return w.id == id; });
             if (!ok)
             {
-                auto it = std::find(waiters.begin(), waiters.end(), id);
                 if (it != waiters.end())
                     waiters.erase(it);
                 cv.notify_all();
                 return false;
             }
 
-            waiters.pop_front();
+            if (it != waiters.end())
+                waiters.erase(it);
             ++activeCount;
             cv.notify_all();
             return true;

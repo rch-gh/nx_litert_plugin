@@ -3,6 +3,10 @@
 #include "person_tracker.h"
 
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+
+#include <libyuv.h>
 
 #include "exceptions.h"
 
@@ -56,6 +60,200 @@ float computeBestShotScore(const Frame& frame, const Detection& det)
     return det.confidence * (0.50F + 0.25F * sharpnessScore + 0.15F * sizeScore + 0.10F * marginScore);
 }
 
+uint32_t crc32Update(uint32_t crc, const uint8_t* data, size_t len) noexcept
+{
+    for (size_t i = 0; i < len; ++i)
+    {
+        crc ^= data[i];
+        for (int b = 0; b < 8; ++b)
+            crc = (crc & 1U) ? ((crc >> 1) ^ 0xEDB88320U) : (crc >> 1);
+    }
+    return crc;
+}
+
+void appendBe32(std::vector<char>& out, uint32_t v)
+{
+    out.push_back(static_cast<char>((v >> 24) & 0xFFU));
+    out.push_back(static_cast<char>((v >> 16) & 0xFFU));
+    out.push_back(static_cast<char>((v >> 8) & 0xFFU));
+    out.push_back(static_cast<char>(v & 0xFFU));
+}
+
+void appendPngChunk(std::vector<char>& out, const char type[4], const uint8_t* data, size_t len)
+{
+    appendBe32(out, static_cast<uint32_t>(len));
+    out.insert(out.end(), type, type + 4);
+    if (len > 0)
+        out.insert(out.end(), reinterpret_cast<const char*>(data), reinterpret_cast<const char*>(data) + len);
+    uint32_t crc = 0xFFFFFFFFU;
+    crc = crc32Update(crc, reinterpret_cast<const uint8_t*>(type), 4);
+    if (len > 0)
+        crc = crc32Update(crc, data, len);
+    appendBe32(out, crc ^ 0xFFFFFFFFU);
+}
+
+std::vector<char> encodeRgb24AsPng(const uint8_t* rgb, int width, int height)
+{
+    // Build raw filtered scanlines: filter byte (0 = None) + RGB24 row.
+    const size_t rowBytes = static_cast<size_t>(width) * 3U;
+    const size_t rawSize = static_cast<size_t>(height) * (1U + rowBytes);
+    std::vector<uint8_t> raw;
+    raw.reserve(rawSize);
+    for (int y = 0; y < height; ++y)
+    {
+        raw.push_back(0);
+        const uint8_t* row = rgb + static_cast<size_t>(y) * rowBytes;
+        raw.insert(raw.end(), row, row + rowBytes);
+    }
+
+    // Wrap raw bytes in a valid zlib stream using uncompressed (stored) DEFLATE blocks.
+    constexpr size_t kMaxBlock = 65535U;
+    const size_t numBlocks = (raw.size() + kMaxBlock - 1U) / kMaxBlock;
+    std::vector<uint8_t> zlib;
+    zlib.reserve(2U + numBlocks * 5U + raw.size() + 4U);
+    zlib.push_back(0x78); // CMF: deflate, 32K window
+    zlib.push_back(0x01); // FLG: FCHECK valid, no preset dict, fastest
+
+    uint32_t s1 = 1U;
+    uint32_t s2 = 0U;
+    constexpr uint32_t kAdlerMod = 65521U;
+
+    size_t offset = 0;
+    while (offset < raw.size())
+    {
+        const size_t chunk = std::min(kMaxBlock, raw.size() - offset);
+        const bool isLast = (offset + chunk) >= raw.size();
+        const uint16_t len = static_cast<uint16_t>(chunk);
+        const uint16_t nlen = static_cast<uint16_t>(~len);
+        zlib.push_back(isLast ? 0x01 : 0x00);
+        zlib.push_back(static_cast<uint8_t>(len & 0xFFU));
+        zlib.push_back(static_cast<uint8_t>((len >> 8) & 0xFFU));
+        zlib.push_back(static_cast<uint8_t>(nlen & 0xFFU));
+        zlib.push_back(static_cast<uint8_t>((nlen >> 8) & 0xFFU));
+        zlib.insert(zlib.end(), raw.begin() + static_cast<ptrdiff_t>(offset),
+            raw.begin() + static_cast<ptrdiff_t>(offset + chunk));
+        for (size_t i = 0; i < chunk; ++i)
+        {
+            s1 += raw[offset + i];
+            if (s1 >= kAdlerMod)
+                s1 -= kAdlerMod;
+            s2 += s1;
+            if (s2 >= kAdlerMod)
+                s2 -= kAdlerMod;
+        }
+        offset += chunk;
+    }
+    const uint32_t adler = (s2 << 16) | s1;
+    zlib.push_back(static_cast<uint8_t>((adler >> 24) & 0xFFU));
+    zlib.push_back(static_cast<uint8_t>((adler >> 16) & 0xFFU));
+    zlib.push_back(static_cast<uint8_t>((adler >> 8) & 0xFFU));
+    zlib.push_back(static_cast<uint8_t>(adler & 0xFFU));
+
+    std::vector<char> png;
+    png.reserve(8U + 25U + 12U + zlib.size() + 12U);
+    static constexpr char kSig[8] = {
+        '\x89', 'P', 'N', 'G', '\r', '\n', '\x1A', '\n'
+    };
+    png.insert(png.end(), kSig, kSig + 8);
+
+    uint8_t ihdr[13] = {};
+    const uint32_t w = static_cast<uint32_t>(width);
+    const uint32_t h = static_cast<uint32_t>(height);
+    ihdr[0] = static_cast<uint8_t>((w >> 24) & 0xFFU);
+    ihdr[1] = static_cast<uint8_t>((w >> 16) & 0xFFU);
+    ihdr[2] = static_cast<uint8_t>((w >> 8) & 0xFFU);
+    ihdr[3] = static_cast<uint8_t>(w & 0xFFU);
+    ihdr[4] = static_cast<uint8_t>((h >> 24) & 0xFFU);
+    ihdr[5] = static_cast<uint8_t>((h >> 16) & 0xFFU);
+    ihdr[6] = static_cast<uint8_t>((h >> 8) & 0xFFU);
+    ihdr[7] = static_cast<uint8_t>(h & 0xFFU);
+    ihdr[8] = 8; // bit depth
+    ihdr[9] = 2; // color type: RGB
+    ihdr[10] = 0; // compression: deflate
+    ihdr[11] = 0; // filter: adaptive
+    ihdr[12] = 0; // interlace: none
+    appendPngChunk(png, "IHDR", ihdr, sizeof(ihdr));
+    appendPngChunk(png, "IDAT", zlib.data(), zlib.size());
+    appendPngChunk(png, "IEND", nullptr, 0);
+    return png;
+}
+
+std::vector<char> encodeBestShotPng(const Frame& frame, const Rect& normalizedBox, int maxDim = 160)
+{
+    if (!frame.yData || !frame.uData || !frame.vData || frame.width < 2 || frame.height < 2)
+        return {};
+
+    const float x1 = std::clamp(normalizedBox.min_corner().x(), 0.0F, 1.0F);
+    const float y1 = std::clamp(normalizedBox.min_corner().y(), 0.0F, 1.0F);
+    const float x2 = std::clamp(normalizedBox.max_corner().x(), 0.0F, 1.0F);
+    const float y2 = std::clamp(normalizedBox.max_corner().y(), 0.0F, 1.0F);
+
+    int sx = static_cast<int>(x1 * frame.width) & ~1;
+    int sy = static_cast<int>(y1 * frame.height) & ~1;
+    int ex = static_cast<int>(std::ceil(x2 * frame.width)) & ~1;
+    int ey = static_cast<int>(std::ceil(y2 * frame.height)) & ~1;
+    sx = std::clamp(sx, 0, frame.width - 2);
+    sy = std::clamp(sy, 0, frame.height - 2);
+    ex = std::clamp(ex, sx + 2, frame.width & ~1);
+    ey = std::clamp(ey, sy + 2, frame.height & ~1);
+    const int cropW = ex - sx;
+    const int cropH = ey - sy;
+    if (cropW < 2 || cropH < 2)
+        return {};
+
+    const float scale = std::min(1.0F,
+        static_cast<float>(maxDim) / static_cast<float>(std::max(cropW, cropH)));
+    int dstW = std::max(2, static_cast<int>(std::lround(cropW * scale)) & ~1);
+    int dstH = std::max(2, static_cast<int>(std::lround(cropH * scale)) & ~1);
+
+    const uint8_t* srcY = frame.yData + static_cast<size_t>(sy) * frame.yStride + sx;
+    const uint8_t* srcU = frame.uData + static_cast<size_t>(sy / 2) * frame.uStride + (sx / 2);
+    const uint8_t* srcV = frame.vData + static_cast<size_t>(sy / 2) * frame.vStride + (sx / 2);
+
+    const int dstUvW = dstW / 2;
+    const int dstUvH = dstH / 2;
+    std::vector<uint8_t> scaledY(static_cast<size_t>(dstW) * dstH);
+    std::vector<uint8_t> scaledU(static_cast<size_t>(dstUvW) * dstUvH);
+    std::vector<uint8_t> scaledV(static_cast<size_t>(dstUvW) * dstUvH);
+
+    if (libyuv::I420Scale(
+            srcY, frame.yStride,
+            srcU, frame.uStride,
+            srcV, frame.vStride,
+            cropW, cropH,
+            scaledY.data(), dstW,
+            scaledU.data(), dstUvW,
+            scaledV.data(), dstUvW,
+            dstW, dstH,
+            libyuv::kFilterBilinear) != 0)
+    {
+        return {};
+    }
+
+    // I420ToABGR writes R, G, B, A bytes in little-endian memory order.
+    std::vector<uint8_t> rgba(static_cast<size_t>(dstW) * dstH * 4U);
+    if (libyuv::I420ToABGR(
+            scaledY.data(), dstW,
+            scaledU.data(), dstUvW,
+            scaledV.data(), dstUvW,
+            rgba.data(), dstW * 4,
+            dstW, dstH) != 0)
+    {
+        return {};
+    }
+
+    const size_t pixelCount = static_cast<size_t>(dstW) * dstH;
+    std::vector<uint8_t> rgb(pixelCount * 3U);
+    for (size_t i = 0; i < pixelCount; ++i)
+    {
+        rgb[i * 3U + 0U] = rgba[i * 4U + 0U];
+        rgb[i * 3U + 1U] = rgba[i * 4U + 1U];
+        rgb[i * 3U + 2U] = rgba[i * 4U + 2U];
+    }
+
+    return encodeRgb24AsPng(rgb.data(), dstW, dstH);
+}
+
 } // namespace
 
 using namespace std::string_literals;
@@ -94,6 +292,21 @@ void PersonTracker::setConfig(const std::shared_ptr<const Config> config, bool u
 bool PersonTracker::hasActiveTracks() const
 {
     return !m_tracks.empty() || (m_tracker && !m_tracker->tracks().empty());
+}
+
+size_t PersonTracker::activePersonTrackCount() const noexcept
+{
+    size_t count = 0;
+    for (const auto& pair : m_tracks)
+    {
+        const TrackPtr& track = pair.second;
+        if (!track || track->detections.empty())
+            continue;
+        const auto& lastDet = track->detections.back();
+        if (lastDet && lastDet->classId == 0)
+            ++count;
+    }
+    return count;
 }
 
 bool PersonTracker::areAllTracksStationary() const noexcept
@@ -147,6 +360,24 @@ std::optional<NormalizedCropRoi> PersonTracker::activeTracksBounds() const noexc
     return bounds;
 }
 
+void PersonTracker::fillStationaryTrackBounds(std::vector<NormalizedCropRoi>& out) const
+{
+    out.clear();
+    for (const auto& pair : m_tracks)
+    {
+        const TrackPtr& track = pair.second;
+        if (!track || !track->isConfirmed() || !track->isStationary() || track->detections.empty())
+            continue;
+        const auto& box = track->detections.back()->boundingBox;
+        const float xMin = std::clamp(box.min_corner().x(), 0.0F, 1.0F);
+        const float yMin = std::clamp(box.min_corner().y(), 0.0F, 1.0F);
+        const float xMax = std::clamp(box.max_corner().x(), 0.0F, 1.0F);
+        const float yMax = std::clamp(box.max_corner().y(), 0.0F, 1.0F);
+        if (xMax > xMin && yMax > yMin)
+            out.push_back(NormalizedCropRoi{xMin, yMin, xMax, yMax});
+    }
+}
+
 void PersonTracker::advanceMissedFrames(size_t missedFrames)
 {
     if (m_tracker && missedFrames > 0)
@@ -173,11 +404,12 @@ EventList PersonTracker::finishAllTracks()
 PersonTracker::Result PersonTracker::run(
     const Frame& frame,
     const DetectionList& detections,
-    bool hasDetections)
+    bool hasDetections,
+    bool fromCroppedInference)
 {
     try
     {
-        return runImpl(frame, detections, hasDetections);
+        return runImpl(frame, detections, hasDetections, fromCroppedInference);
     }
     catch (const std::exception& e)
     {
@@ -191,7 +423,8 @@ PersonTracker::Result PersonTracker::run(
 PersonTracker::Result PersonTracker::runImpl(
     const Frame& frame,
     const DetectionList& detections,
-    bool hasDetections)
+    bool hasDetections,
+    bool fromCroppedInference)
 {
     TrackedObjects detectionsToTrack = convertDetectionsToTrackedObjects(frame, detections);
 
@@ -202,12 +435,12 @@ PersonTracker::Result PersonTracker::runImpl(
     DetectionInternalList detectionsInternal =
         convertTrackedObjectsToDetections(frame, trackedDetections, m_idMapper.get());
 
-    processDetections(frame, detectionsInternal);
+    processDetections(frame, detectionsInternal, fromCroppedInference);
 
     finishTracks();
 
     EventList events = generateEvents();
-    BestShotList bestShots = extractBestShots();
+    BestShotList bestShots = extractBestShots(frame);
 
     cleanup();
 
@@ -230,7 +463,7 @@ PersonTracker::Result PersonTracker::runImpl(
     };
 }
 
-BestShotList PersonTracker::extractBestShots()
+BestShotList PersonTracker::extractBestShots(const Frame& frame)
 {
     BestShotList result;
     for (const auto& pair: m_tracks)
@@ -239,7 +472,18 @@ BestShotList PersonTracker::extractBestShots()
         if (!track || track->detections.empty())
             continue;
         if (auto bestShot = track->consumeBestShot())
+        {
+            if (m_config && m_config->inlineThumbnails && bestShot->timestampUs == frame.timestampUs)
+            {
+                auto png = encodeBestShotPng(frame, bestShot->boundingBox);
+                if (!png.empty())
+                {
+                    bestShot->imageData = std::move(png);
+                    bestShot->imageDataFormat = "image/png";
+                }
+            }
             result.push_back(std::move(bestShot));
+        }
     }
     return result;
 }
@@ -281,8 +525,8 @@ std::shared_ptr<ITrackerByMatching> PersonTracker::createPersonTrackerByMatching
     params.iou_weight = 0.80F;
     params.low_conf_iou_thr = 0.40F;
     params.iou_gate_thr = 0.10F;
-    params.min_det_conf = 0.30F;
-    params.max_coast_inferences = 1;
+    params.min_det_conf = 0.20F;
+    params.max_coast_inferences = 3;
     params.max_coast_duration_us = 1250000ULL;
     params.predict = 6;
     params.drop_forgotten_tracks = false; //< To detect just finished tracks
@@ -378,7 +622,8 @@ void PersonTracker::copyDetectionsHistoryToTrack(
 
 void PersonTracker::processDetection(
     const Frame& frame,
-    const std::shared_ptr<DetectionInternal>& detection)
+    const std::shared_ptr<DetectionInternal>& detection,
+    bool fromCroppedInference)
 {
     const int64_t tbmTrackId = detection->cvTrackId;
     TrackPtr track = getOrCreateTrack(m_idMapper->get(tbmTrackId));
@@ -395,7 +640,8 @@ void PersonTracker::processDetection(
         detection->detection,
         /*isTrackStarted*/ true,
         smoothingFactor,
-        stationaryDurationUs);
+        stationaryDurationUs,
+        detection->detection->hasLocalMotion);
 
     const Status trackStatus = track->status();
 
@@ -405,10 +651,11 @@ void PersonTracker::processDetection(
 
 void PersonTracker::processDetections(
     const Frame& frame,
-    const DetectionInternalList& detectionsInternal)
+    const DetectionInternalList& detectionsInternal,
+    bool fromCroppedInference)
 {
     for (const DetectionInternalPtr& detection: detectionsInternal)
-        processDetection(frame, detection);
+        processDetection(frame, detection, fromCroppedInference);
 }
 
 EventList PersonTracker::generateEvents()
@@ -465,7 +712,15 @@ EventList PersonTracker::generateEvents()
         {
             result.push_back(std::make_shared<StoppedObject>(
                 track->detections.back()->timestampUs,
-                track->id()));
+                track->id(),
+                /*isActive*/ true));
+        }
+        if (track->consumeStoppedFinishEvent() && !track->detections.empty())
+        {
+            result.push_back(std::make_shared<StoppedObject>(
+                track->detections.back()->timestampUs,
+                track->id(),
+                /*isActive*/ false));
         }
     }
 

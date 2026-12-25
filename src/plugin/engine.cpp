@@ -49,14 +49,23 @@ Result<const ISettingsResponse*> Engine::settingsReceived()
     const bool enabled = val.empty() ? true : toBool(val);
     m_globalEnabled.store(enabled, std::memory_order_relaxed);
 
-    const std::string threadsStr = settingValue("threadCount");
-    const int threads = threadsStr.empty() ? 0 : std::max(0, std::stoi(threadsStr));
+    const std::string diagVal = settingValue("diagnosticEventsEnabled");
+    const bool diagEnabled = diagVal.empty() ? true : toBool(diagVal);
+    m_diagnosticEventsEnabled.store(diagEnabled, std::memory_order_relaxed);
+
+    auto parseIntOrDefault = [](const std::string& s, int fallback) noexcept {
+        if (s.empty())
+            return fallback;
+        try { return std::stoi(s); }
+        catch (...) { return fallback; }
+    };
+
+    const int threads = std::max(0, parseIntOrDefault(settingValue("threadCount"), 0));
     m_threadCount.store(threads, std::memory_order_relaxed);
 
-    const std::string telemetryStr = settingValue("telemetryIntervalSec");
-    const int telemetrySec = telemetryStr.empty()
-        ? Config::Default::kTelemetryIntervalSec
-        : std::clamp(std::stoi(telemetryStr), 0, 86400);
+    const int telemetrySec = std::clamp(
+        parseIntOrDefault(settingValue("telemetryIntervalSec"), Config::Default::kTelemetryIntervalSec),
+        0, 86400);
     m_telemetryIntervalSec.store(telemetrySec, std::memory_order_relaxed);
 
     const std::string perf = settingValue("edgetpuPerformance");
@@ -69,6 +78,7 @@ Result<const ISettingsResponse*> Engine::settingsReceived()
 
     m_settingsGeneration.fetch_add(1, std::memory_order_relaxed);
     NX_PRINT << "Global settings updated: enabled=" << (enabled ? "true" : "false")
+             << ", diagnosticEvents=" << (diagEnabled ? "true" : "false")
              << ", threads=" << threads
              << ", edgetpuPerf=" << edgetpuPerformance()
              << ", telemetrySec=" << telemetrySec;
@@ -278,11 +288,26 @@ nx::kit::Json Engine::deviceAgentSettingsModelJson(bool showEdgeTpuPerformance) 
         { "caption", "Inference Rate" },
         { "items", Json::array {
             Json::object {
+                { "type", "ComboBox" },
+                { "caption", "FPS Cap Mode" },
+                { "description",
+                  "Fixed enforces Max Inference FPS as a hard cap. Adaptive dynamically scales "
+                  "the rate between 2 fps (stationary/empty) and Max Inference FPS (multiple moving tracks), "
+                  "with contention fallback." },
+                { "name", "fpsCapMode" },
+                { "defaultValue", "adaptive" },
+                { "range", Json::array { "fixed", "adaptive" } },
+                { "itemCaptions", Json::object {
+                    { "fixed", "Fixed Hard Cap" },
+                    { "adaptive", "Adaptive" },
+                } },
+            },
+            Json::object {
                 { "type", "SpinBox" },
                 { "caption", "Max Inference FPS" },
                 { "description",
-                  "Maximum inference rate per camera (fps). When lower than the stream FPS, "
-                  "frames are evenly interleaved and tracked between detections." },
+                  "Maximum inference rate per camera (fps). Used as the hard cap in Fixed mode, "
+                  "or as the upper ceiling in Adaptive mode." },
                 { "name", "detectionFrequencyFps" },
                 { "defaultValue", D::kDetectionFrequencyFps },
                 { "minValue", 1 },
@@ -448,6 +473,15 @@ nx::kit::Json Engine::deviceAgentSettingsModelJson(bool showEdgeTpuPerformance) 
                 { "minValue", 0 },
                 { "maxValue", 90 },
             },
+            Json::object {
+                { "type", "CheckBox" },
+                { "caption", "Include Inline Best-Shot Thumbnails" },
+                { "description",
+                  "Attach uncompressed PNG crops directly to Best-Shot packets. When disabled, "
+                  "Nx VMS extracts thumbnails from the archive stream instead (reduces DB/network load)." },
+                { "name", "inlineThumbnails" },
+                { "defaultValue", D::kInlineThumbnails },
+            },
         } },
     };
 
@@ -532,7 +566,7 @@ std::string Engine::manifestString() const noexcept
 {
     const nx::kit::Json manifestJson = nx::kit::Json::object {
         { "capabilities", "needUncompressedVideoFrames_yuv420" },
-        { "streamTypeFilter", "motion|uncompressedVideo" },
+        { "streamTypeFilter", "uncompressedVideo" },
         { "preferredStream", "secondary" },
         { "deviceAgentSettingsModel", deviceAgentSettingsModelJson(/*showEdgeTpuPerformance*/ false) },
     };
@@ -713,9 +747,9 @@ protected:
         perfItems.push_back(Json::object {
             { "type", "SpinBox" },
             { "name", "telemetryIntervalSec" },
-            { "caption", "Telemetry Log Interval (s)" },
-            { "description", "Interval in seconds to log inference latency, effective FPS, "
-              "active accelerator, and frame-skip ratios (0 disables)." },
+            { "caption", "Telemetry Event Interval (s)" },
+            { "description", "Interval in seconds to emit telemetry Plugin Diagnostic Events "
+              "with inference latency, effective FPS, active accelerator, and frame-skip ratios (0 disables)." },
             { "defaultValue", nx::vms_server_plugins::analytics::nx_litert_plugin::Config::Default::kTelemetryIntervalSec },
             { "minValue", 0 },
             { "maxValue", 86400 },
@@ -727,7 +761,7 @@ protected:
             { "description",
                 "This is an open-source plugin demonstrating people, vehicle, and animal detection "
                 "and tracking using LiteRT and libyuv." },
-            { "version", "1.2.0" },
+            { "version", "1.3.0" },
             { "vendor", "Open Source" },
             { "engineSettingsModel", Json::object {
                 { "type", "Settings" },
@@ -738,6 +772,14 @@ protected:
                         { "caption", "Enable Analytics Processing" },
                         { "description",
                             "Master switch to enable or pause inference and tracking across all cameras." },
+                        { "defaultValue", true },
+                    },
+                    Json::object {
+                        { "type", "CheckBox" },
+                        { "name", "diagnosticEventsEnabled" },
+                        { "caption", "Enable Diagnostic Events" },
+                        { "description",
+                            "Emit telemetry and critical error Plugin Diagnostic Events to the VMS server." },
                         { "defaultValue", true },
                     },
                     Json::object {

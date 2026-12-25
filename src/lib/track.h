@@ -37,8 +37,10 @@ public:
         const DetectionPtr& detection,
         bool isTrackStarted = true,
         float boxSmoothingFactor = 0.0F,
-        int64_t stationaryDurationUs = 10000000LL);
+        int64_t stationaryDurationUs = 10000000LL,
+        bool fromCroppedInference = false);
     bool consumeStoppedEvent();
+    bool consumeStoppedFinishEvent();
     bool isStationary() const { return m_isStationary; }
     bool isConfirmed() const { return m_confirmed; }
 
@@ -53,16 +55,22 @@ private:
     float m_bestShotScore = -1.0F;
     bool m_bestShotDirty = false;
     Point m_anchorCentroid{0.0F, 0.0F};
+    Rect m_anchorBox{{0.0F, 0.0F}, {0.0F, 0.0F}};
     int64_t m_anchorTimestampUs = 0;
+    int m_moveDebounceCount = 0;
     bool m_hasAnchor = false;
     bool m_isStationary = false;
     bool m_stoppedEventPending = false;
+    bool m_stoppedEventFinishPending = false;
+    bool m_stoppedEventActive = false;
     bool m_stoppedEventEmitted = false;
     int m_hitCount = 0;
     bool m_confirmed = false;
     std::vector<std::pair<int, float>> m_classScoreHist;
     int m_dominantClassId = -1;
     float m_dominantClassScore = -1.0F;
+    float m_totalClassScore = 0.0F;
+    bool m_classLocked = false;
 };
 
 using TrackPtr = std::shared_ptr<Track>;

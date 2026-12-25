@@ -2,6 +2,7 @@
 
 #include "object_detection_processor.h"
 
+#include <cmath>
 #include <vector>
 
 #define NX_PRINT_PREFIX (this->logUtils.printPrefix)
@@ -30,14 +31,19 @@ ObjectDetectionProcessor::ObjectDetectionProcessor(
     logUtils(logUtils),
     m_objectDetector(std::make_unique<ObjectDetector>(modelDir, logUtils, config)),
     m_personTracker(std::make_unique<PersonTracker>(modelDir, logUtils, config)),
-    m_roiProcessor(std::make_unique<RoiProcessor>(logUtils, config))
+    m_roiProcessor(std::make_unique<RoiProcessor>(logUtils, config)),
+    m_reidEmbedder(ReidEmbedder::isAvailable() ? &ReidEmbedder::sharedInstance() : nullptr)
 {
 }
 
 ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
     const Frame& frame,
     bool needToDetectObjects,
-    const std::optional<NormalizedCropRoi>& cropRoi)
+    const std::optional<NormalizedCropRoi>& cropRoi,
+    int priority,
+    const std::vector<uint8_t>* motionMask,
+    int motionGridW,
+    int motionGridH)
 {
     if (m_terminated || !m_config || m_config->modelType == ModelType::none)
         return {};
@@ -52,7 +58,7 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
     {
         try
         {
-            detections = m_objectDetector->run(frame, &detectorStats, cropRoi);
+            detections = m_objectDetector->run(frame, &detectorStats, cropRoi, priority);
         }
         catch (const ObjectDetectionError& e)
         {
@@ -84,11 +90,78 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
         };
     }
 
+    // Annotate each detection with whether actual luma motion overlaps its own bounding box.
+    // Objects outside the motion ROI start as Stationary; objects inside start as Moving.
+    if (motionMask && !motionMask->empty() && motionGridW > 0 && motionGridH > 0)
+    {
+        for (const auto& det : detections)
+        {
+            if (!det)
+                continue;
+            const int c0 = std::clamp(static_cast<int>(std::floor(det->boundingBox.min_corner().x() * motionGridW)), 0, motionGridW - 1);
+            const int c1 = std::clamp(static_cast<int>(std::ceil(det->boundingBox.max_corner().x() * motionGridW)) - 1, c0, motionGridW - 1);
+            const int r0 = std::clamp(static_cast<int>(std::floor(det->boundingBox.min_corner().y() * motionGridH)), 0, motionGridH - 1);
+            const int r1 = std::clamp(static_cast<int>(std::ceil(det->boundingBox.max_corner().y() * motionGridH)) - 1, r0, motionGridH - 1);
+            bool hasMotion = false;
+            for (int gy = r0; gy <= r1 && !hasMotion; ++gy)
+            {
+                for (int gx = c0; gx <= c1; ++gx)
+                {
+                    const int idx = gy * motionGridW + gx;
+                    const size_t byteIdx = static_cast<size_t>(idx / 8);
+                    if (byteIdx < motionMask->size() &&
+                        ((*motionMask)[byteIdx] & static_cast<uint8_t>(1u << (idx % 8))) != 0)
+                    {
+                        hasMotion = true;
+                        break;
+                    }
+                }
+            }
+            det->hasLocalMotion = hasMotion;
+        }
+    }
+    else
+    {
+        // When no motion mask is available (motion gating disabled or initial frame),
+        // default to true so newly appearing objects are not falsely frozen as Stationary.
+        for (const auto& det : detections)
+        {
+            if (det)
+                det->hasLocalMotion = true;
+        }
+    }
+
+    // Run embedded CPU OSNet-x0.25 Re-ID strictly on person detections when there are
+    // multiple people present (2+ detections or 2+ active person tracks for occlusion recovery).
+    if (m_reidEmbedder && !detections.empty())
+    {
+        size_t personCount = 0;
+        for (const auto& det : detections)
+        {
+            if (det && det->classId == 0 && !det->isLowConfidence)
+                ++personCount;
+        }
+        if (personCount >= 2 ||
+            (personCount >= 1 && m_personTracker->activePersonTrackCount() >= 2))
+        {
+            const auto reidStart = std::chrono::high_resolution_clock::now();
+            for (const auto& det : detections)
+            {
+                if (det && det->classId == 0 && !det->isLowConfidence)
+                    m_reidEmbedder->extractEmbedding(frame, det->boundingBox, det->reidEmbedding);
+            }
+            const auto reidEnd = std::chrono::high_resolution_clock::now();
+            detectorStats.postprocessUs +=
+                std::chrono::duration_cast<std::chrono::microseconds>(reidEnd - reidStart).count();
+        }
+    }
+
     PersonTracker::Result trackerResult;
     try
     {
         const bool hasDetections = needToDetectObjects && !detectorStats.backpressureSkipped;
-        trackerResult = m_personTracker->run(frame, detections, hasDetections);
+        trackerResult = m_personTracker->run(
+            frame, detections, hasDetections, detectorStats.cropped);
     }
     catch (const ObjectTrackingError& e)
     {

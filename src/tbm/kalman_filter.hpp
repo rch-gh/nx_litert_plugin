@@ -232,6 +232,60 @@ public:
 
     bool isInitialized() const { return initialized_; }
 
+    /**
+     * Computes the inverse 4x4 innovation covariance S^-1 = (H*P*H^T + R)^-1
+     * so Mahalanobis distance can be evaluated across many detections per track.
+     */
+    inline bool computeInnovationInverse(
+        std::array<float, 16>& sInvOut,
+        float meas_noise_scale = 1.0f) const {
+        if (!initialized_)
+            return false;
+        const float w = std::max(1.0f, x_[2]);
+        const float h = std::max(1.0f, x_[3]);
+        const float noise_scale = std::max(1.0f, meas_noise_scale);
+        const float rx = std::max(0.25f, detail::kStdWeightPos * w) * noise_scale;
+        const float ry = std::max(0.25f, detail::kStdWeightPos * h) * noise_scale;
+
+        std::array<float, 16> S{};
+        for (int i = 0; i < 4; ++i) {
+            for (int j = 0; j < 4; ++j)
+                S[i * 4 + j] = P_[i * 8 + j];
+        }
+        S[0 * 4 + 0] += rx * rx;
+        S[1 * 4 + 1] += ry * ry;
+        S[2 * 4 + 2] += rx * rx;
+        S[3 * 4 + 3] += ry * ry;
+        return detail::invert4x4(S, sInvOut);
+    }
+
+    /**
+     * Computes squared 4D Mahalanobis distance d^2 = y^T * S^-1 * y (chi-square, 4 DoF:
+     * 95% = 9.4877, 99% = 13.2767, 99.9% = 18.4668).
+     */
+    inline float mahalanobisDistanceSq(
+        const Rect& r,
+        const std::array<float, 16>& sInv) const {
+        const float mw = std::max(1.0f, static_cast<float>(r.width));
+        const float mh = std::max(1.0f, static_cast<float>(r.height));
+        const float mcx = static_cast<float>(r.x) + 0.5f * mw;
+        const float mcy = static_cast<float>(r.y) + 0.5f * mh;
+        const std::array<float, 4> y = {
+            mcx - x_[0],
+            mcy - x_[1],
+            mw - x_[2],
+            mh - x_[3],
+        };
+        float d2 = 0.0f;
+        for (int i = 0; i < 4; ++i) {
+            float row = 0.0f;
+            for (int j = 0; j < 4; ++j)
+                row += sInv[i * 4 + j] * y[j];
+            d2 += y[i] * row;
+        }
+        return d2;
+    }
+
     inline Rect rect() const {
         const int w = std::max(1, static_cast<int>(std::lround(x_[2])));
         const int h = std::max(1, static_cast<int>(std::lround(x_[3])));

@@ -24,6 +24,7 @@
 #include <nx/sdk/analytics/helpers/object_metadata.h>
 #include <nx/sdk/analytics/helpers/object_metadata_packet.h>
 #include <nx/sdk/analytics/helpers/object_track_best_shot_packet.h>
+#include <nx/sdk/analytics/helpers/object_track_title_packet.h>
 
 #include "engine.h"
 #include "lib/config.h"
@@ -71,27 +72,34 @@ Ptr<ObjectMetadataPacket> convertDetectionsToObjectMetadataPacket(
             detection->isStationary ? "Stationary" : "Moving"));
         int confidencePct = static_cast<int>(
             std::lround(std::clamp(detection->confidence, 0.0F, 1.0F) * 100.0F));
+        std::string confidenceStr;
         if (colorAssigner)
         {
             const auto visual = colorAssigner->infoFor(*detection, timestampUs);
-            if (visual.confidencePct >= 0)
+            if (!visual.confidenceStr.empty())
+                confidenceStr = visual.confidenceStr;
+            else if (visual.confidencePct >= 0)
                 confidencePct = visual.confidencePct;
             if (visual.id > 0)
             {
                 objectMetadata->addAttribute(makePtr<Attribute>(
                     IAttribute::Type::string,
                     "ID",
-                    std::to_string(visual.id)));
+                    visual.idStr.empty() ? std::to_string(visual.id) : visual.idStr));
             }
             objectMetadata->addAttribute(makePtr<Attribute>(
                 IAttribute::Type::string,
                 "nx.sys.color",
                 visual.color));
+            objectMetadata->addAttribute(makePtr<Attribute>(
+                IAttribute::Type::string,
+                "Color",
+                visual.colorName));
         }
         objectMetadata->addAttribute(makePtr<Attribute>(
             IAttribute::Type::string,
             "Confidence",
-            std::to_string(confidencePct) + "%"));
+            confidenceStr.empty() ? (std::to_string(confidencePct) + "%") : confidenceStr));
 
         objectMetadataPacket->addItem(objectMetadata);
     }
@@ -102,18 +110,59 @@ Ptr<ObjectMetadataPacket> convertDetectionsToObjectMetadataPacket(
     return objectMetadataPacket;
 }
 
-MetadataPacketList convertBestShotsToMetadataPacketList(const BestShotList& bestShots)
+MetadataPacketList convertBestShotsToMetadataPacketList(
+    const BestShotList& bestShots,
+    DeviceAgent::TrackColorAssigner* colorAssigner)
 {
     MetadataPacketList result;
-    result.reserve(bestShots.size());
+    result.reserve(bestShots.size() * 2);
     for (const std::shared_ptr<BestShot>& bestShot: bestShots)
     {
+        const nx::sdk::analytics::Rect nxRect = convertRectToNxRect(bestShot->boundingBox);
+        const bool hasImage = !bestShot->imageData.empty() && !bestShot->imageDataFormat.empty();
+        // When inline cropped imageData is attached, Nx VMS interprets boundingBox relative
+        // to that image rather than the full video frame.
+        const nx::sdk::analytics::Rect bestShotRect = hasImage
+            ? nx::sdk::analytics::Rect(0.0F, 0.0F, 1.0F, 1.0F)
+            : nxRect;
         auto objectTrackBestShotPacket = makePtr<ObjectTrackBestShotPacket>(
             bestShot->trackId,
             bestShot->timestampUs,
-            convertRectToNxRect(bestShot->boundingBox)
+            bestShotRect
         );
+        if (hasImage)
+            objectTrackBestShotPacket->setImage(bestShot->imageDataFormat, bestShot->imageData);
         result.push_back(objectTrackBestShotPacket);
+
+        std::string title = "Object";
+        int confidencePct = static_cast<int>(
+            std::lround(std::clamp(bestShot->confidence, 0.0F, 1.0F) * 100.0F));
+        if (colorAssigner && !bestShot->trackId.isNull())
+        {
+            const auto it = colorAssigner->infoByTrack.find(bestShot->trackId);
+            if (it != colorAssigner->infoByTrack.end())
+            {
+                const auto& info = it->second;
+                if (info.objectTypeId == kPersonObjectType)
+                    title = "Person";
+                else if (info.objectTypeId == kVehicleObjectType)
+                    title = "Vehicle";
+                else if (info.objectTypeId == kAnimalObjectType)
+                    title = "Animal";
+                if (info.id > 0)
+                    title += " #" + std::to_string(info.id);
+                if (info.confidencePct >= 0)
+                    confidencePct = info.confidencePct;
+            }
+        }
+        title += " (" + std::to_string(confidencePct) + "%)";
+
+        auto titlePacket = makePtr<ObjectTrackTitlePacket>(
+            bestShot->trackId,
+            bestShot->timestampUs,
+            nxRect,
+            title);
+        result.push_back(titlePacket);
     }
     return result;
 }
@@ -135,6 +184,13 @@ MetadataPacketList convertEventsToEventMetadataPackets(const EventList& events)
         eventMetadata->setDescription(event->description());
         eventMetadata->setTypeId(event->type());
         eventMetadata->setIsActive(event->isActive);
+        if (const std::string eventKey = event->key(); !eventKey.empty())
+            eventMetadata->setKey(eventKey);
+        if (const auto personEvent = std::dynamic_pointer_cast<PersonEvent>(event);
+            personEvent && !personEvent->trackId.isNull())
+        {
+            eventMetadata->setTrackId(personEvent->trackId);
+        }
 
         eventMetadataPacket->addItem(eventMetadata);
         eventMetadataPacket->setTimestampUs(event->timestampUs);
@@ -162,7 +218,8 @@ MetadataPacketList convertObjectDetectionResultToMetadataPacketList(
         result.push_back(objectMetadataPacket);
 
     const MetadataPacketList objectTrackBestShotPackets = convertBestShotsToMetadataPacketList(
-        objectDetectionResult.bestShots);
+        objectDetectionResult.bestShots,
+        colorAssigner);
     result.insert(
         result.end(),
         std::make_move_iterator(objectTrackBestShotPackets.begin()),
@@ -218,6 +275,55 @@ static std::string formatHexRgb(uint8_t r, uint8_t g, uint8_t b) noexcept
     return out;
 }
 
+static const char* classifyColorName(uint8_t r, uint8_t g, uint8_t b) noexcept
+{
+    const float rf = static_cast<float>(r) / 255.0F;
+    const float gf = static_cast<float>(g) / 255.0F;
+    const float bf = static_cast<float>(b) / 255.0F;
+    const float maxC = std::max({rf, gf, bf});
+    const float minC = std::min({rf, gf, bf});
+    const float delta = maxC - minC;
+    const float sat = (maxC > 0.0F) ? (delta / maxC) : 0.0F;
+
+    if (maxC < 0.20F)
+        return "Black";
+    if (sat < 0.16F)
+    {
+        if (maxC >= 0.78F)
+            return "White";
+        return "Gray";
+    }
+
+    float hue = 0.0F;
+    if (delta > 0.0F)
+    {
+        if (maxC == rf)
+            hue = 60.0F * std::fmod((gf - bf) / delta, 6.0F);
+        else if (maxC == gf)
+            hue = 60.0F * (((bf - rf) / delta) + 2.0F);
+        else
+            hue = 60.0F * (((rf - gf) / delta) + 4.0F);
+        if (hue < 0.0F)
+            hue += 360.0F;
+    }
+
+    if (hue < 15.0F || hue >= 340.0F)
+        return (maxC > 0.70F && sat < 0.55F) ? "Pink" : "Red";
+    if (hue < 42.0F)
+        return (maxC < 0.55F) ? "Brown" : "Orange";
+    if (hue < 70.0F)
+        return "Yellow";
+    if (hue < 165.0F)
+        return "Green";
+    if (hue < 205.0F)
+        return "Cyan";
+    if (hue < 260.0F)
+        return "Blue";
+    if (hue < 305.0F)
+        return "Purple";
+    return "Pink";
+}
+
 DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner::infoFor(
     const Detection& detection,
     int64_t nowUs) noexcept
@@ -257,7 +363,13 @@ DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner
                     it->second.domR = detection.domR;
                     it->second.domG = detection.domG;
                     it->second.domB = detection.domB;
+                    it->second.reportedR = detection.domR;
+                    it->second.reportedG = detection.domG;
+                    it->second.reportedB = detection.domB;
+                    it->second.colorSamples = 1;
                     it->second.hasDomColor = true;
+                    it->second.color = formatHexRgb(it->second.reportedR, it->second.reportedG, it->second.reportedB);
+                    it->second.colorName = classifyColorName(it->second.reportedR, it->second.reportedG, it->second.reportedB);
                 }
                 else
                 {
@@ -267,8 +379,23 @@ DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner
                         (static_cast<int>(it->second.domG) * 3 + static_cast<int>(detection.domG) + 2) >> 2);
                     it->second.domB = static_cast<uint8_t>(
                         (static_cast<int>(it->second.domB) * 3 + static_cast<int>(detection.domB) + 2) >> 2);
+                    ++it->second.colorSamples;
+
+                    const int dr = static_cast<int>(it->second.domR) - static_cast<int>(it->second.reportedR);
+                    const int dg = static_cast<int>(it->second.domG) - static_cast<int>(it->second.reportedG);
+                    const int db = static_cast<int>(it->second.domB) - static_cast<int>(it->second.reportedB);
+                    const int distSq = dr * dr + dg * dg + db * db;
+                    // Stabilize reported color: ignore minor lighting jitter; lock tightly after 5 samples.
+                    const int updateThrSq = (it->second.colorSamples >= 5) ? (80 * 80) : (32 * 32);
+                    if (distSq > updateThrSq)
+                    {
+                        it->second.reportedR = it->second.domR;
+                        it->second.reportedG = it->second.domG;
+                        it->second.reportedB = it->second.domB;
+                        it->second.color = formatHexRgb(it->second.reportedR, it->second.reportedG, it->second.reportedB);
+                        it->second.colorName = classifyColorName(it->second.reportedR, it->second.reportedG, it->second.reportedB);
+                    }
                 }
-                it->second.color = formatHexRgb(it->second.domR, it->second.domG, it->second.domB);
             }
             return it->second;
         }
@@ -279,19 +406,26 @@ DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner
     info.lastBox = detection.boundingBox;
     info.confidencePct = static_cast<int>(
         std::lround(std::clamp(detection.confidence, 0.0F, 1.0F) * 100.0F));
+    info.confidenceStr = std::to_string(info.confidencePct) + "%";
     if (detection.hasDominantColor)
     {
         info.domR = detection.domR;
         info.domG = detection.domG;
         info.domB = detection.domB;
+        info.reportedR = detection.domR;
+        info.reportedG = detection.domG;
+        info.reportedB = detection.domB;
+        info.colorSamples = 1;
         info.hasDomColor = true;
-        info.color = formatHexRgb(info.domR, info.domG, info.domB);
+        info.color = formatHexRgb(info.reportedR, info.reportedG, info.reportedB);
+        info.colorName = classifyColorName(info.reportedR, info.reportedG, info.reportedB);
     }
     else
     {
         auto& typeIdx = nextIndexByType[detection.objectTypeId];
         const size_t paletteIndex = (baseOffsetForType(detection.objectTypeId) + typeIdx++) % kPaletteSize;
         info.color = kPalette[paletteIndex];
+        info.colorName = kPalette[paletteIndex];
     }
 
     if (!trackId.isNull())
@@ -301,7 +435,7 @@ DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner
         {
             if (const auto oldIt = infoByTrack.find(trackOrder.front()); oldIt != infoByTrack.end())
             {
-                activeIds.erase(oldIt->second.id);
+                activeIdsByType[oldIt->second.objectTypeId].erase(oldIt->second.id);
                 infoByTrack.erase(oldIt);
             }
             trackOrder.pop_front();
@@ -313,11 +447,12 @@ DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner
         uint64_t reacquiredId = 0;
         float bestIou = 0.40F;
         auto bestRetiredIt = retiredIds.end();
+        auto& activeIdsForType = activeIdsByType[detection.objectTypeId];
         for (auto rIt = retiredIds.begin(); rIt != retiredIds.end(); ++rIt)
         {
             if ((nowUs - rIt->retiredAtUs) <= kSpatialReacquireWindowUs &&
                 rIt->objectTypeId == detection.objectTypeId &&
-                !activeIds.count(rIt->id))
+                !activeIdsForType.count(rIt->id))
             {
                 if (info.hasDomColor && rIt->hasDomColor)
                 {
@@ -345,16 +480,17 @@ DeviceAgent::TrackColorAssigner::TrackVisualInfo DeviceAgent::TrackColorAssigner
         if (reacquiredId > 0)
         {
             info.id = reacquiredId;
-            activeIds.insert(info.id);
+            activeIdsForType.insert(info.id);
         }
         else
         {
             uint64_t lowestId = 1;
-            while (activeIds.count(lowestId))
+            while (activeIdsForType.count(lowestId))
                 ++lowestId;
             info.id = lowestId;
-            activeIds.insert(info.id);
+            activeIdsForType.insert(info.id);
         }
+        info.idStr = std::to_string(info.id);
         infoByTrack.emplace(trackId, info);
         trackOrder.push_back(trackId);
     }
@@ -436,7 +572,8 @@ R"json(
             },
             {
                 "id": ")json" + StoppedObject::kType + R"json(",
-                "name": ")json" + StoppedObject::kName + R"json("
+                "name": ")json" + StoppedObject::kName + R"json(",
+                "flags": "stateDependent"
             }
         ],
         "objectTypes": [
@@ -446,7 +583,9 @@ R"json(
                 "attributes": [
                     { "name": "ID", "type": "String" },
                     { "name": "Type", "type": "String" },
-                    { "name": "Movement", "type": "String" }
+                    { "name": "Movement", "type": "String" },
+                    { "name": "Color", "type": "String" },
+                    { "name": "Confidence", "type": "String" }
                 ]
             }
         ]
@@ -454,19 +593,19 @@ R"json(
    "supportedTypes": [
         {
             "objectTypeId": ")json" + kPersonObjectType + R"json(",
-            "attributes": [ "ID", "Movement" ]
+            "attributes": [ "ID", "Movement", "Color", "Confidence" ]
         },
         {
             "objectTypeId": ")json" + kVehicleObjectType + R"json(",
-            "attributes": [ "ID", "Type", "Movement" ]
+            "attributes": [ "ID", "Type", "Movement", "Color", "Confidence" ]
         },
         {
             "objectTypeId": ")json" + kAnimalObjectType + R"json(",
-            "attributes": [ "ID", "Type", "Movement" ]
+            "attributes": [ "ID", "Type", "Movement", "Color", "Confidence" ]
         },
         {
             "objectTypeId": ")json" + kObjectObjectType + R"json(",
-            "attributes": [ "ID", "Type", "Movement" ]
+            "attributes": [ "ID", "Type", "Movement", "Color", "Confidence" ]
         },
         {
             "eventTypeId": ")json" + PersonDetected::kType + R"json("
@@ -567,13 +706,62 @@ bool DeviceAgent::pushUncompressedVideoFrame(Ptr<const IUncompressedVideoFrame> 
             ts > 0 &&
             ts >= m_lastEnqueuedTimestampUs &&
             ts < nextInferTs;
-        if (canSkipIdleCopy)
+        bool skipThisFrame = canSkipIdleCopy;
+        bool hasPeekedSample = false;
+        LumaGrid peekedSample{};
+        if (canSkipIdleCopy &&
+            m_motionIdle.load(std::memory_order_acquire) &&
+            m_hasPeekLumaSample &&
+            videoFrame->width() == m_peekLumaFrameW &&
+            videoFrame->height() == m_peekLumaFrameH &&
+            videoFrame->planeCount() >= 1)
+        {
+            const float minPct = m_minMotionPctAtomic.load(std::memory_order_relaxed);
+            const float maxPct = m_maxMotionPctAtomic.load(std::memory_order_relaxed);
+            const uint8_t* yData = reinterpret_cast<const uint8_t*>(videoFrame->data(0));
+            const int yStride = videoFrame->lineSize(0);
+            if (minPct > 0.0F && yData && yStride >= m_peekLumaFrameW)
+            {
+                constexpr int kPixelDiffThreshold = 12;
+                constexpr int kTotalCells = kLumaGridW * kLumaGridH;
+                int changed = 0;
+                int idx = 0;
+                for (int gy = 0; gy < kLumaGridH; ++gy)
+                {
+                    const int py0 = std::min(m_peekLumaFrameH - 1,
+                        (gy * m_peekLumaFrameH + m_peekLumaFrameH / 2) / kLumaGridH);
+                    const int py1 = std::min(m_peekLumaFrameH - 1, py0 + 1);
+                    const uint8_t* row0 = yData + static_cast<size_t>(py0) * yStride;
+                    const uint8_t* row1 = yData + static_cast<size_t>(py1) * yStride;
+                    for (int gx = 0; gx < kLumaGridW; ++gx)
+                    {
+                        const int px0 = std::min(m_peekLumaFrameW - 1,
+                            (gx * m_peekLumaFrameW + m_peekLumaFrameW / 2) / kLumaGridW);
+                        const int px1 = std::min(m_peekLumaFrameW - 1, px0 + 1);
+                        const int avg = (static_cast<int>(row0[px0]) + static_cast<int>(row0[px1]) +
+                                         static_cast<int>(row1[px0]) + static_cast<int>(row1[px1]) + 2) >> 2;
+                        peekedSample[idx] = static_cast<uint8_t>(avg);
+                        if (std::abs(avg - static_cast<int>(m_peekPrevLumaSample[idx])) > kPixelDiffThreshold)
+                            ++changed;
+                        ++idx;
+                    }
+                }
+                hasPeekedSample = true;
+                const float motionPct = (static_cast<float>(changed) / static_cast<float>(kTotalCells)) * 100.0F;
+                if (motionPct >= minPct && motionPct <= maxPct)
+                    skipThisFrame = false; // Wake worker immediately on motion onset.
+            }
+        }
+        if (skipThisFrame)
         {
             ++m_queueSkippedIdleCopy;
         }
         else
         {
-            bufferFrameLocked(videoFrame.get(), m_nextEnqueueFrameIndex++);
+            bufferFrameLocked(
+                std::move(videoFrame),
+                m_nextEnqueueFrameIndex++,
+                hasPeekedSample ? &peekedSample : nullptr);
             m_newestFrameTimestampUs = ts;
             m_lastEnqueuedTimestampUs = ts;
             enqueued = true;
@@ -650,19 +838,23 @@ NormalizedCropRoi clampAspectRatio(NormalizedCropRoi r, float minAspect, float m
 bool isMotionMaskSimilar(
     const std::vector<uint8_t>& cur,
     const std::vector<uint8_t>& prev,
-    float minChangePct) noexcept
+    float /*minChangePct*/) noexcept
 {
     if (cur.empty() || cur.size() != prev.size())
         return false;
 
-    int diffBits = 0;
+    int interBits = 0;
+    int unionBits = 0;
     for (size_t i = 0; i < cur.size(); ++i)
-        diffBits += std::popcount(static_cast<uint8_t>(cur[i] ^ prev[i]));
+    {
+        interBits += std::popcount(static_cast<uint8_t>(cur[i] & prev[i]));
+        unionBits += std::popcount(static_cast<uint8_t>(cur[i] | prev[i]));
+    }
+    if (unionBits == 0)
+        return true;
 
-    const float totalBits = static_cast<float>(cur.size() * 8);
-    const float diffPct = (static_cast<float>(diffBits) / totalBits) * 100.0F;
-    const float thrPct = std::max(0.5F, minChangePct * 0.5F);
-    return diffPct < thrPct;
+    const float iou = static_cast<float>(interBits) / static_cast<float>(unionBits);
+    return iou >= 0.75F;
 }
 
 } // namespace
@@ -670,6 +862,8 @@ bool isMotionMaskSimilar(
 float DeviceAgent::computeLumaMotion(
     const Frame& frame,
     const std::optional<NormalizedCropRoi>& roiFilter,
+    const std::vector<NormalizedCropRoi>& ignoreBoxes,
+    const LumaGrid* precomputedLuma,
     std::vector<uint8_t>* outMask,
     std::optional<NormalizedCropRoi>* outBounds) noexcept
 {
@@ -678,26 +872,34 @@ float DeviceAgent::computeLumaMotion(
     if (!frame.yData || frame.width <= 0 || frame.height <= 0 || frame.yStride < frame.width)
         return 100.0F;
 
-    int idx = 0;
-    for (int gy = 0; gy < kLumaGridH; ++gy)
+    if (precomputedLuma)
     {
-        const int py0 = std::min(frame.height - 1, (gy * frame.height + frame.height / 2) / kLumaGridH);
-        const int py1 = std::min(frame.height - 1, py0 + 1);
-        const uint8_t* row0 = frame.yData + static_cast<size_t>(py0) * frame.yStride;
-        const uint8_t* row1 = frame.yData + static_cast<size_t>(py1) * frame.yStride;
-        for (int gx = 0; gx < kLumaGridW; ++gx)
+        m_curLumaSample = *precomputedLuma;
+    }
+    else
+    {
+        int idx = 0;
+        for (int gy = 0; gy < kLumaGridH; ++gy)
         {
-            const int px0 = std::min(frame.width - 1, (gx * frame.width + frame.width / 2) / kLumaGridW);
-            const int px1 = std::min(frame.width - 1, px0 + 1);
-            const int avg = (static_cast<int>(row0[px0]) + static_cast<int>(row0[px1]) +
-                             static_cast<int>(row1[px0]) + static_cast<int>(row1[px1]) + 2) >> 2;
-            m_curLumaSample[idx++] = static_cast<uint8_t>(avg);
+            const int py0 = std::min(frame.height - 1, (gy * frame.height + frame.height / 2) / kLumaGridH);
+            const int py1 = std::min(frame.height - 1, py0 + 1);
+            const uint8_t* row0 = frame.yData + static_cast<size_t>(py0) * frame.yStride;
+            const uint8_t* row1 = frame.yData + static_cast<size_t>(py1) * frame.yStride;
+            for (int gx = 0; gx < kLumaGridW; ++gx)
+            {
+                const int px0 = std::min(frame.width - 1, (gx * frame.width + frame.width / 2) / kLumaGridW);
+                const int px1 = std::min(frame.width - 1, px0 + 1);
+                const int avg = (static_cast<int>(row0[px0]) + static_cast<int>(row0[px1]) +
+                                 static_cast<int>(row1[px0]) + static_cast<int>(row1[px1]) + 2) >> 2;
+                m_curLumaSample[idx++] = static_cast<uint8_t>(avg);
+            }
         }
     }
 
     if (!m_hasPrevLumaSample || m_prevLumaFrameW != frame.width || m_prevLumaFrameH != frame.height)
     {
         m_prevLumaSample = m_curLumaSample;
+        m_cellNoiseEma.fill(0.0F);
         m_hasPrevLumaSample = true;
         m_prevLumaFrameW = frame.width;
         m_prevLumaFrameH = frame.height;
@@ -718,7 +920,7 @@ float DeviceAgent::computeLumaMotion(
         endRow = std::clamp(static_cast<int>(std::ceil(roiFilter->yMax * kLumaGridH)) - 1, startRow, kLumaGridH - 1);
     }
 
-    constexpr int kPixelDiffThreshold = 16;
+    constexpr int kPixelDiffThreshold = 12;
     constexpr int kTotalCells = kLumaGridW * kLumaGridH;
     constexpr int kMaskBytes = (kTotalCells + 7) / 8;
     if (outMask)
@@ -730,11 +932,33 @@ float DeviceAgent::computeLumaMotion(
     int minRow = kLumaGridH;
     int maxRow = -1;
 
+    constexpr float kNoiseSuppressThreshold = 0.70F;
     for (int gy = startRow; gy <= endRow; ++gy)
     {
+        const float cellCy = (static_cast<float>(gy) + 0.5F) / static_cast<float>(kLumaGridH);
         for (int gx = startCol; gx <= endCol; ++gx)
         {
             const int cellIdx = gy * kLumaGridW + gx;
+            if (m_cellNoiseEma[cellIdx] >= kNoiseSuppressThreshold)
+                continue;
+
+            if (!ignoreBoxes.empty())
+            {
+                const float cellCx = (static_cast<float>(gx) + 0.5F) / static_cast<float>(kLumaGridW);
+                bool insideStationary = false;
+                for (const auto& box : ignoreBoxes)
+                {
+                    if (cellCx >= box.xMin && cellCx <= box.xMax &&
+                        cellCy >= box.yMin && cellCy <= box.yMax)
+                    {
+                        insideStationary = true;
+                        break;
+                    }
+                }
+                if (insideStationary)
+                    continue;
+            }
+
             if (std::abs(static_cast<int>(m_curLumaSample[cellIdx]) -
                          static_cast<int>(m_prevLumaSample[cellIdx])) > kPixelDiffThreshold)
             {
@@ -768,6 +992,7 @@ float DeviceAgent::computeLumaMotion(
 bool DeviceAgent::needToDetectObjects(
     int64_t frameTimestampUs,
     const Frame& frame,
+    const LumaGrid* precomputedLuma,
     std::vector<uint8_t>* outMotionMask,
     std::optional<NormalizedCropRoi>* outMotionBounds,
     bool* outResetMotionHistory,
@@ -815,25 +1040,37 @@ bool DeviceAgent::needToDetectObjects(
     std::optional<NormalizedCropRoi> lumaBounds;
     if (motionEnabled)
     {
+        if (m_objectDetectionProcessor)
+            m_objectDetectionProcessor->fillStationaryTrackBounds(m_stationaryBoxes);
+        else
+            m_stationaryBoxes.clear();
         lumaMotionPct = computeLumaMotion(
             frame,
             m_configuredRoiBounds,
+            m_stationaryBoxes,
+            precomputedLuma,
             outMotionMask ? &lumaMask : nullptr,
             outMotionBounds ? &lumaBounds : nullptr);
     }
 
+    const bool hasActiveTracks = m_objectDetectionProcessor && m_objectDetectionProcessor->hasActiveTracks();
     if (m_nextInferenceTimestampUs > 0 && frameTimestampUs < m_nextInferenceTimestampUs)
     {
+        const bool motionInRange =
+            motionEnabled &&
+            lumaMotionPct >= m_config->minMotionPercentage &&
+            lumaMotionPct <= m_config->maxMotionPercentage;
+        // Break immediately out of fpsCap on fresh motion onset after a quiet scene
+        // so fast-moving objects are caught on their entry frame without waiting for the pacing tick.
+        const bool motionOnsetWake = motionInRange && m_wasMotionIdle && !hasActiveTracks;
         // If new luma motion arrives while in empty-detection backoff, break out of backoff at 1x FPS.
         const int64_t baseIntervalUs = 1000000LL / std::max(1, m_config->maxInferenceFps);
         const bool motionBreaksBackoff =
-            motionEnabled &&
+            motionInRange &&
             m_emptyDetectionStreak >= 3 &&
-            lumaMotionPct >= m_config->minMotionPercentage &&
-            lumaMotionPct <= m_config->maxMotionPercentage &&
             (m_lastInferenceTimestampUs == 0 ||
              (frameTimestampUs - m_lastInferenceTimestampUs) >= baseIntervalUs);
-        if (!motionBreaksBackoff)
+        if (!motionOnsetWake && !motionBreaksBackoff)
         {
             setSkip(m_emptyDetectionStreak >= 3 ? SkipReason::backoff : SkipReason::fpsCap);
             return false;
@@ -853,6 +1090,19 @@ bool DeviceAgent::needToDetectObjects(
         return skipOrRefreshIdleTrack(SkipReason::noLumaMotion, true);
     }
 
+    // Min-object-size motion gate: skip tiny motion blobs smaller than configured minimums
+    // when no active tracks are currently being updated.
+    if (!hasActiveTracks && lumaBounds)
+    {
+        const float motionW = lumaBounds->xMax - lumaBounds->xMin;
+        const float motionH = lumaBounds->yMax - lumaBounds->yMin;
+        if (motionW < m_config->minObjectWidth * 0.8F ||
+            motionH < m_config->minObjectHeight * 0.8F)
+        {
+            return skipOrRefreshIdleTrack(SkipReason::noLumaMotion, false);
+        }
+    }
+
     if (outMotionMask)
     {
         *outMotionMask = std::move(lumaMask);
@@ -866,7 +1116,10 @@ bool DeviceAgent::needToDetectObjects(
     return true;
 }
 
-void DeviceAgent::bufferFrameLocked(const IUncompressedVideoFrame* nxFrame, int64_t frameIndex) noexcept
+void DeviceAgent::bufferFrameLocked(
+    Ptr<const IUncompressedVideoFrame> nxFrame,
+    int64_t frameIndex,
+    const LumaGrid* peekedLuma) noexcept
 {
     if (!nxFrame || nxFrame->planeCount() < 3)
         return;
@@ -882,38 +1135,25 @@ void DeviceAgent::bufferFrameLocked(const IUncompressedVideoFrame* nxFrame, int6
     if (!yPtr || !uPtr || !vPtr || yStride < w || uStride <= 0 || vStride <= 0)
         return;
 
-    const int chromaH = (h + 1) / 2;
-    const size_t yBytes = static_cast<size_t>(yStride) * h;
-    const size_t uBytes = static_cast<size_t>(uStride) * chromaH;
-    const size_t vBytes = static_cast<size_t>(vStride) * chromaH;
-
     constexpr size_t kMaxBufferedFrames = 2;
     while (m_frameBuffer.size() >= kMaxBufferedFrames)
     {
         ++m_queueDroppedStale;
-        if (m_recycledFrameBuffers.size() < kMaxBufferedFrames)
-            m_recycledFrameBuffers.push_back(std::move(m_frameBuffer.front()));
         m_frameBuffer.pop_front();
     }
 
     BufferedYuvFrame buf;
-    if (!m_recycledFrameBuffers.empty())
-    {
-        buf = std::move(m_recycledFrameBuffers.back());
-        m_recycledFrameBuffers.pop_back();
-    }
-
     buf.width = w;
     buf.height = h;
     buf.timestampUs = nxFrame->timestampUs();
     buf.frameIndex = frameIndex;
-    buf.yStride = yStride;
-    buf.uStride = uStride;
-    buf.vStride = vStride;
-    buf.yData.assign(yPtr, yPtr + yBytes);
-    buf.uData.assign(uPtr, uPtr + uBytes);
-    buf.vData.assign(vPtr, vPtr + vBytes);
+    if (peekedLuma)
+    {
+        buf.hasLumaSample = true;
+        buf.lumaSample = *peekedLuma;
+    }
     buf.enqueuedAt = std::chrono::steady_clock::now();
+    buf.nxFrame = std::move(nxFrame);
     m_frameBuffer.push_back(std::move(buf));
 }
 
@@ -922,17 +1162,21 @@ void DeviceAgent::reportCriticalError(
     const std::string& description) noexcept
 {
     NX_PRINT << "ERROR: " << caption << " " << description;
-    pushIntegrationDiagnosticEvent(
-        IIntegrationDiagnosticEvent::Level::error,
-        caption,
-        description);
+    if (!m_engine || m_engine->isDiagnosticEventsEnabled())
+    {
+        pushIntegrationDiagnosticEvent(
+            IIntegrationDiagnosticEvent::Level::error,
+            caption,
+            description);
+    }
 }
 
 void DeviceAgent::reportTelemetryIfDue() noexcept
 {
+    const bool diagEnabled = !m_engine || m_engine->isDiagnosticEventsEnabled();
     const int intervalSec = m_engine ? m_engine->telemetryIntervalSec()
         : (m_config ? m_config->telemetryIntervalSec : 0);
-    if (!m_config || intervalSec <= 0)
+    if (!m_config || intervalSec <= 0 || !diagEnabled)
         return;
 
     const auto now = std::chrono::steady_clock::now();
@@ -958,6 +1202,12 @@ void DeviceAgent::reportTelemetryIfDue() noexcept
     m_telemetry.framesOffered += queueOffered;
     m_telemetry.skippedIdleCopy += queueIdleCopy;
     m_telemetry.droppedQueueStale += queueDroppedStale;
+
+    if (m_telemetry.framesReceived <= 0 || m_telemetry.inferencesRun <= 0)
+    {
+        m_telemetry.reset(now);
+        return;
+    }
 
     const int64_t totalOffered = std::max(m_telemetry.framesOffered, m_telemetry.framesReceived);
     const double denomOffered = static_cast<double>(std::max<int64_t>(1, totalOffered));
@@ -997,29 +1247,34 @@ void DeviceAgent::reportTelemetryIfDue() noexcept
 
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(1)
-        << "Telemetry [" << accel << ", motion=" << motionMode << "]: "
-        << "offered=" << totalOffered
-        << ", preprocessed=" << m_telemetry.framesPreprocessed
-        << ", inferred=" << m_telemetry.inferencesRun
+        << "Engine: " << accel << " | motion=" << motionMode;
+    if (m_config->minMotionPercentage > 0.0F)
+        oss << " (" << kLumaGridW << "x" << kLumaGridH << ")";
+    oss << " | fps=" << effFps << "\n"
+        << "Frames: offered=" << totalOffered
+        << ", queue=" << m_telemetry.lastQueueDepth
+        << ", lag={avg=" << avgLagMs << " ms, max=" << maxLagMs << " ms}\n"
+        << "Preprocessed: " << m_telemetry.framesPreprocessed
+        << " {avg=" << avgPreMs << " ms, max=" << maxPreMs << " ms}\n"
+        << "Inferred: " << m_telemetry.inferencesRun
         << " {full=" << m_telemetry.inferredFull
-        << ", crop=" << m_telemetry.inferredCropped << "}"
-        << ", postprocessed=" << m_telemetry.framesPostprocessed
-        << " (" << effFps << " fps)"
-        << ", pre={avg=" << avgPreMs << " ms, max=" << maxPreMs << " ms}"
-        << ", infer={avg=" << avgMs << " ms, max=" << maxMs << " ms}"
-        << ", post={avg=" << avgPostMs << " ms, max=" << maxPostMs << " ms}"
-        << ", reduction=" << pct(totalReduced) << "% {"
+        << ", crop=" << m_telemetry.inferredCropped
+        << ", avg=" << avgMs << " ms, max=" << maxMs << " ms}\n"
+        << "Postprocessed: " << m_telemetry.framesPostprocessed
+        << " {avg=" << avgPostMs << " ms, max=" << maxPostMs << " ms}\n"
+        << "Reduction: " << pct(totalReduced) << "% {"
         << "idleCopy=" << pct(m_telemetry.skippedIdleCopy) << "%"
         << ", staleDrop=" << pct(m_telemetry.droppedQueueStale) << "%"
         << ", fpsCap=" << pct(m_telemetry.skippedFpsCap) << "%"
         << ", backoff=" << pct(m_telemetry.skippedBackoff) << "%"
         << ", noLumaMotion=" << pct(m_telemetry.skippedNoLumaMotion) << "%"
         << ", similarMask=" << pct(m_telemetry.skippedIdenticalMask) << "%"
-        << ", backpressure=" << pct(m_telemetry.skippedBackpressure) << "%}"
-        << ", queue=" << m_telemetry.lastQueueDepth
-        << ", lag={avg=" << avgLagMs << " ms, max=" << maxLagMs << " ms}";
+        << ", backpressure=" << pct(m_telemetry.skippedBackpressure) << "%}";
 
-    NX_OUTPUT << oss.str();
+    pushIntegrationDiagnosticEvent(
+        IIntegrationDiagnosticEvent::Level::info,
+        "LiteRT Telemetry",
+        oss.str());
 
     m_telemetry.reset(now);
 }
@@ -1074,7 +1329,13 @@ void DeviceAgent::applyPendingConfig(
         m_emptyDetectionStreak = 0;
         m_backoffActive.store(false, std::memory_order_release);
         m_previousMotionMask.clear();
+        m_previousMotionMaskTsUs = 0;
+        m_cellNoiseEma.fill(0.0F);
         m_hasPrevLumaSample = false;
+        m_wasMotionIdle = false;
+        m_motionIdle.store(false, std::memory_order_release);
+        m_minMotionPctAtomic.store(newConfig ? newConfig->minMotionPercentage : 0.0F, std::memory_order_relaxed);
+        m_maxMotionPctAtomic.store(newConfig ? newConfig->maxMotionPercentage : 100.0F, std::memory_order_relaxed);
         m_prevLumaFrameW = 0;
         m_prevLumaFrameH = 0;
         m_lastFrameTimestampUs.reset();
@@ -1083,8 +1344,6 @@ void DeviceAgent::applyPendingConfig(
             m_queueFramesOffered = 0;
             m_queueSkippedIdleCopy = 0;
             m_queueDroppedStale = 0;
-            m_recycledFrameBuffers.clear();
-            m_recycledFrameBuffers.shrink_to_fit();
         }
         m_telemetry.reset();
         m_trackColorAssigner.reset();
@@ -1148,7 +1407,8 @@ void DeviceAgent::workerLoop() noexcept
                    !m_hasPendingConfig &&
                    m_frameBuffer.empty())
             {
-                const int telSec = m_engine ? m_engine->telemetryIntervalSec() : 0;
+                const bool diagEnabled = !m_engine || m_engine->isDiagnosticEventsEnabled();
+                const int telSec = (m_engine && diagEnabled) ? m_engine->telemetryIntervalSec() : 0;
                 if (telSec > 0)
                 {
                     const auto status = m_queueCv.wait_for(
@@ -1190,8 +1450,6 @@ void DeviceAgent::workerLoop() noexcept
                 while (m_frameBuffer.size() > 1)
                 {
                     ++m_queueDroppedStale;
-                    if (m_recycledFrameBuffers.size() < 2)
-                        m_recycledFrameBuffers.push_back(std::move(m_frameBuffer.front()));
                     m_frameBuffer.pop_front();
                 }
                 buffered = std::move(m_frameBuffer.front());
@@ -1201,14 +1459,6 @@ void DeviceAgent::workerLoop() noexcept
 
         if (idleTelemetryCheck)
         {
-            {
-                std::lock_guard<std::mutex> queueLock(m_queueMutex);
-                if (m_frameBuffer.empty() && !m_recycledFrameBuffers.empty())
-                {
-                    m_recycledFrameBuffers.clear();
-                    m_recycledFrameBuffers.shrink_to_fit();
-                }
-            }
             std::lock_guard<std::mutex> lock(m_processingMutex);
             reportTelemetryIfDue();
             continue;
@@ -1225,12 +1475,8 @@ void DeviceAgent::workerLoop() noexcept
         }
 
         processBufferedFrame(buffered);
-
-        {
-            std::lock_guard<std::mutex> queueLock(m_queueMutex);
-            if (m_recycledFrameBuffers.size() < kMaxBufferedFrames)
-                m_recycledFrameBuffers.push_back(std::move(buffered));
-        }
+        buffered.nxFrame.reset();
+        buffered.hasLumaSample = false;
     }
 }
 
@@ -1277,17 +1523,10 @@ void DeviceAgent::processBufferedFrame(BufferedYuvFrame& buffered) noexcept
 
     ++m_frameIndex;
 
-    Frame frame(
-        buffered.width,
-        buffered.height,
-        buffered.timestampUs,
-        m_frameIndex,
-        buffered.yData.data(),
-        buffered.yStride,
-        buffered.uData.data(),
-        buffered.uStride,
-        buffered.vData.data(),
-        buffered.vStride);
+    if (!buffered.nxFrame)
+        return;
+
+    Frame frame(buffered.nxFrame.get(), m_frameIndex);
 
     if (m_frameIndex == 0)
         m_fpsChangeTimestampUs = frame.timestampUs;
@@ -1327,11 +1566,6 @@ void DeviceAgent::processBufferedFrame(BufferedYuvFrame& buffered) noexcept
             m_trackColorAssigner.reset();
             m_fpsChangeTimestampUs = frame.timestampUs;
             m_mediaStreamStatistics = std::make_unique<nx::sdk::MediaStreamStatistics>();
-            {
-                std::lock_guard<std::mutex> queueLock(m_queueMutex);
-                m_recycledFrameBuffers.clear();
-                m_recycledFrameBuffers.shrink_to_fit();
-            }
 
             try
             {
@@ -1381,6 +1615,7 @@ void DeviceAgent::processBufferedFrame(BufferedYuvFrame& buffered) noexcept
     const bool detectObjects = needToDetectObjects(
         frame.timestampUs,
         frame,
+        buffered.hasLumaSample ? &buffered.lumaSample : nullptr,
         &m_currentMotionMask,
         &motionBounds,
         &resetMotionHistory,
@@ -1389,8 +1624,18 @@ void DeviceAgent::processBufferedFrame(BufferedYuvFrame& buffered) noexcept
     if (detectObjects)
     {
         m_previousMotionMask.swap(m_currentMotionMask);
+        m_previousMotionMaskTsUs = frame.timestampUs;
+        m_wasMotionIdle = false;
+        m_motionIdle.store(false, std::memory_order_release);
         if (m_config->minMotionPercentage > 0.0F && m_hasPrevLumaSample)
+        {
             m_prevLumaSample = m_curLumaSample;
+            std::lock_guard<std::mutex> queueLock(m_queueMutex);
+            m_peekPrevLumaSample = m_curLumaSample;
+            m_hasPeekLumaSample = true;
+            m_peekLumaFrameW = frame.width;
+            m_peekLumaFrameH = frame.height;
+        }
     }
     else
     {
@@ -1402,9 +1647,20 @@ void DeviceAgent::processBufferedFrame(BufferedYuvFrame& buffered) noexcept
             case SkipReason::identicalMask: ++m_telemetry.skippedIdenticalMask; break;
             case SkipReason::none: break;
         }
+        if (skipReason == SkipReason::noLumaMotion)
+        {
+            m_wasMotionIdle = true;
+            m_motionIdle.store(true, std::memory_order_release);
+        }
         if (resetMotionHistory)
         {
-            m_previousMotionMask.clear();
+            // Keep previous motion mask across brief quiet gaps (3 s) so similarMask can catch repetitive motion.
+            if (m_previousMotionMaskTsUs > 0 &&
+                (frame.timestampUs - m_previousMotionMaskTsUs) > 3000000LL)
+            {
+                m_previousMotionMask.clear();
+                m_previousMotionMaskTsUs = 0;
+            }
             m_emptyDetectionStreak = 0;
             m_backoffActive.store(false, std::memory_order_release);
         }
@@ -1431,6 +1687,14 @@ void DeviceAgent::processBufferedFrame(BufferedYuvFrame& buffered) noexcept
 
         crop = clampAspectRatio(crop, 0.5F, 2.0F);
 
+        // Snap crop bounds to a coarse 1/16 grid so minor motion noise does not constantly
+        // resize the crop window and trigger anchor-box scale jitter in quantized detectors.
+        constexpr float kCropGrid = 16.0F;
+        crop.xMin = std::clamp(std::floor(crop.xMin * kCropGrid) / kCropGrid, 0.0F, 1.0F);
+        crop.yMin = std::clamp(std::floor(crop.yMin * kCropGrid) / kCropGrid, 0.0F, 1.0F);
+        crop.xMax = std::clamp(std::ceil(crop.xMax * kCropGrid) / kCropGrid, crop.xMin + (1.0F / kCropGrid), 1.0F);
+        crop.yMax = std::clamp(std::ceil(crop.yMax * kCropGrid) / kCropGrid, crop.yMin + (1.0F / kCropGrid), 1.0F);
+
         if (effectiveCropRoi)
         {
             crop.xMin = std::max(crop.xMin, effectiveCropRoi->xMin);
@@ -1443,11 +1707,28 @@ void DeviceAgent::processBufferedFrame(BufferedYuvFrame& buffered) noexcept
             effectiveCropRoi = crop;
     }
 
+    int inferPriority = 0;
+    if (m_objectDetectionProcessor)
+    {
+        const size_t activeCount = m_objectDetectionProcessor->activeTrackCount();
+        const bool allStationary = m_objectDetectionProcessor->areAllTracksStationary();
+        if (activeCount >= 2 && !allStationary)
+            inferPriority = 2;
+        else if (activeCount == 1 && !allStationary)
+            inferPriority = 1;
+    }
+
     ObjectDetectionProcessor::Result objectDetectionResult;
     try
     {
         objectDetectionResult = m_objectDetectionProcessor->run(
-            frame, detectObjects, effectiveCropRoi);
+            frame,
+            detectObjects,
+            effectiveCropRoi,
+            inferPriority,
+            (detectObjects && m_config->minMotionPercentage > 0.0F) ? &m_previousMotionMask : nullptr,
+            kLumaGridW,
+            kLumaGridH);
     }
     catch (const FrameProcessingError& e)
     {
@@ -1500,8 +1781,71 @@ void DeviceAgent::processBufferedFrame(BufferedYuvFrame& buffered) noexcept
                 m_emptyDetectionStreak = 0;
             m_backoffActive.store(m_emptyDetectionStreak >= 3, std::memory_order_release);
 
+            // Update per-cell static-noise EMA: bump motion cells with zero detections,
+            // decay cells overlapping real detections (and gently decay all cells).
+            if (m_config && m_config->minMotionPercentage > 0.0F)
+            {
+                constexpr int kTotalCells = kLumaGridW * kLumaGridH;
+                const bool hasDetections = !objectDetectionResult.detections.empty();
+                const auto& inferredMask = m_previousMotionMask;
+                if (!hasDetections && !inferredMask.empty())
+                {
+                    for (int i = 0; i < kTotalCells; ++i)
+                    {
+                        const bool moved = (inferredMask[i / 8] & static_cast<uint8_t>(1u << (i % 8))) != 0;
+                        m_cellNoiseEma[i] = moved
+                            ? std::min(1.0F, m_cellNoiseEma[i] * 0.85F + 0.15F)
+                            : (m_cellNoiseEma[i] * 0.98F);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < kTotalCells; ++i)
+                        m_cellNoiseEma[i] *= 0.98F;
+
+                    for (const auto& det : objectDetectionResult.detections)
+                    {
+                        if (!det)
+                            continue;
+                        const int c0 = std::clamp(static_cast<int>(std::floor(det->boundingBox.min_corner().x() * kLumaGridW)), 0, kLumaGridW - 1);
+                        const int c1 = std::clamp(static_cast<int>(std::ceil(det->boundingBox.max_corner().x() * kLumaGridW)) - 1, c0, kLumaGridW - 1);
+                        const int r0 = std::clamp(static_cast<int>(std::floor(det->boundingBox.min_corner().y() * kLumaGridH)), 0, kLumaGridH - 1);
+                        const int r1 = std::clamp(static_cast<int>(std::ceil(det->boundingBox.max_corner().y() * kLumaGridH)) - 1, r0, kLumaGridH - 1);
+                        for (int gy = r0; gy <= r1; ++gy)
+                            for (int gx = c0; gx <= c1; ++gx)
+                                m_cellNoiseEma[gy * kLumaGridW + gx] *= 0.70F;
+                    }
+                }
+            }
+
             const int backoffMultiplier = 1 + (m_emptyDetectionStreak / 3);
-            const int64_t baseIntervalUs = 1000000LL / std::max(1, m_detectionFrequencyFps);
+            const int maxFps = std::max(1, m_detectionFrequencyFps);
+            int targetFps = maxFps;
+            if (m_config && m_config->adaptiveFps)
+            {
+                const size_t activeTracks = m_objectDetectionProcessor
+                    ? m_objectDetectionProcessor->activeTrackCount()
+                    : 0;
+                const bool allStationary = m_objectDetectionProcessor &&
+                    m_objectDetectionProcessor->areAllTracksStationary();
+                if (activeTracks == 0)
+                    targetFps = std::min(maxFps, 3);
+                else if (allStationary)
+                    targetFps = std::min(maxFps, 2);
+                else if (activeTracks >= 2)
+                    targetFps = maxFps;
+                else
+                    targetFps = std::min(maxFps, std::max(3, (maxFps + 1) / 2));
+
+                size_t queueDepthForPace = 0;
+                {
+                    std::lock_guard<std::mutex> queueLock(m_queueMutex);
+                    queueDepthForPace = m_frameBuffer.size();
+                }
+                if (queueDepthForPace > 0 || inferUs > 60000)
+                    targetFps = std::max(std::min(maxFps, 2), targetFps / 2);
+            }
+            const int64_t baseIntervalUs = 1000000LL / std::max(1, targetFps);
             const int64_t intervalUs = std::min<int64_t>(1000000LL, baseIntervalUs * backoffMultiplier);
             if (m_nextInferenceTimestampUs == 0 || frame.timestampUs - m_nextInferenceTimestampUs >= intervalUs)
                 m_nextInferenceTimestampUs = frame.timestampUs + intervalUs;
@@ -1701,6 +2045,8 @@ void DeviceAgent::parseSettings() noexcept
         }
         const bool ignoreStationaryObjects = parseBoolOrDefault(
             "ignoreStationaryObjects", Config::Default::kIgnoreStationaryObjects);
+        const bool inlineThumbnails = parseBoolOrDefault(
+            "inlineThumbnails", Config::Default::kInlineThumbnails);
         const seconds stationaryDuration = seconds(std::clamp(
             parseIntOrDefault("stationaryDurationSec", (int) Config::Default::kStationaryDuration.count()),
             1, 3600));
@@ -1716,6 +2062,10 @@ void DeviceAgent::parseSettings() noexcept
 
         const int detectionFrequencyFps = std::max(
             1, parseIntOrDefault("detectionFrequencyFps", Config::Default::kDetectionFrequencyFps));
+        const std::string fpsCapModeStr = settingValue("fpsCapMode");
+        const bool adaptiveFps = fpsCapModeStr.empty()
+            ? Config::Default::kAdaptiveFps
+            : (fpsCapModeStr == "adaptive");
 
         const float rawMinMotion = std::clamp(
             parseFloatOrDefault("minMotionPercentage", Config::Default::kMinMotionPercentage), 0.0F, 100.0F);
@@ -1775,6 +2125,7 @@ void DeviceAgent::parseSettings() noexcept
             minDetectionConfidence,
             threadCount,
             detectionFrequencyFps,
+            adaptiveFps,
             minMotionPercentage,
             maxMotionPercentage,
             detectOnlyInRois,
@@ -1802,6 +2153,7 @@ void DeviceAgent::parseSettings() noexcept
             stationaryDuration,
             boxSmoothingFactor,
             telemetryIntervalSec,
+            inlineThumbnails,
         });
         const auto newRoiBounds = computeConfiguredRoiBounds(*newConfig);
 

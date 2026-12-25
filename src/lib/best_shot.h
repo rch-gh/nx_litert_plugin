@@ -3,6 +3,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <nx/sdk/uuid.h>
@@ -17,6 +18,8 @@ struct BestShot
     float confidence = 0;
     int64_t timestampUs = 0;
     nx::sdk::Uuid trackId;
+    std::vector<char> imageData;
+    std::string imageDataFormat;
 };
 
 using BestShotPtr = std::shared_ptr<BestShot>;

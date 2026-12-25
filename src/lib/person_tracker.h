@@ -46,21 +46,38 @@ public:
         const std::shared_ptr<const Config>& config);
 
     void setConfig(const std::shared_ptr<const Config> config, bool updateFpsOnly = false);
-    Result run(const Frame& frame, const DetectionList& detections, bool hasDetections = true);
+    Result run(
+        const Frame& frame,
+        const DetectionList& detections,
+        bool hasDetections = true,
+        bool fromCroppedInference = false);
     bool hasActiveTracks() const;
+    size_t activeTrackCount() const noexcept { return m_tracks.size(); }
+    size_t activePersonTrackCount() const noexcept;
     bool areAllTracksStationary() const noexcept;
     DetectionList cachedDetections() const;
     std::optional<NormalizedCropRoi> activeTracksBounds() const noexcept;
+    void fillStationaryTrackBounds(std::vector<NormalizedCropRoi>& out) const;
     bool isTrackActive(const nx::sdk::Uuid& trackId) const { return m_tracks.find(trackId) != m_tracks.end(); }
     void advanceMissedFrames(size_t missedFrames);
     EventList finishAllTracks();
 
 private:
-    Result runImpl(const Frame& frame, const DetectionList& detections, bool hasDetections);
+    Result runImpl(
+        const Frame& frame,
+        const DetectionList& detections,
+        bool hasDetections,
+        bool fromCroppedInference);
     std::shared_ptr<Track> getOrCreateTrack(const nx::sdk::Uuid& trackId);
     void copyDetectionsHistoryToTrack(const Frame& frame, int64_t cvTrackId, Track* track) const;
-    void processDetection(const Frame& frame, const std::shared_ptr<DetectionInternal>& detection);
-    void processDetections(const Frame& frame, const DetectionInternalList& detectionsInternal);
+    void processDetection(
+        const Frame& frame,
+        const std::shared_ptr<DetectionInternal>& detection,
+        bool fromCroppedInference);
+    void processDetections(
+        const Frame& frame,
+        const DetectionInternalList& detectionsInternal,
+        bool fromCroppedInference);
     EventList generateEvents();
     void cleanupIds();
     void cleanupTracks();
@@ -68,7 +85,7 @@ private:
     std::shared_ptr<tbm::ITrackerByMatching> createPersonTrackerByMatching(int forgetDelay);
     void finishTracks();
     TrackList extractTracks() const;
-    BestShotList extractBestShots();
+    BestShotList extractBestShots(const Frame& frame);
 
 private:
     nx::sdk::LogUtils logUtils;

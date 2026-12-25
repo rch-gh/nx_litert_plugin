@@ -15,6 +15,8 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 option(NX_ENABLE_NATIVE_ARCH "Enable -march=native for target-specific SIMD (non-portable binaries)" OFF)
 option(NX_ENABLE_LTO "Enable link-time optimization (IPO) for plugin and tbm targets in Release builds" ON)
+option(NX_EMBED_OSNET_REID "Embed OSNet-x0.25 TFLite Re-ID weights into the plugin binary when present" ON)
+set(NX_OSNET_MODEL_PATH "${CMAKE_CURRENT_LIST_DIR}/models/osnet_x0_25.tflite" CACHE FILEPATH "Path to OSNet-x0.25 .tflite weights to embed into the plugin binary")
 
 include(FetchContent)
 
@@ -163,6 +165,25 @@ add_library(nx_litert_plugin SHARED
     ${PLUGIN_LIB_SRC}
     ${PLUGIN_SRC}
 )
+
+if(NX_EMBED_OSNET_REID AND EXISTS "${NX_OSNET_MODEL_PATH}")
+    set(_osnet_cpp "${CMAKE_CURRENT_BINARY_DIR}/generated/osnet_model_data.cpp")
+    add_custom_command(
+        OUTPUT "${_osnet_cpp}"
+        COMMAND "${CMAKE_COMMAND}"
+            "-DINPUT_FILE=${NX_OSNET_MODEL_PATH}"
+            "-DOUTPUT_FILE=${_osnet_cpp}"
+            -P "${CMAKE_CURRENT_LIST_DIR}/cmake/embed_binary.cmake"
+        DEPENDS "${NX_OSNET_MODEL_PATH}" "${CMAKE_CURRENT_LIST_DIR}/cmake/embed_binary.cmake"
+        COMMENT "Embedding OSNet-x0.25 Re-ID weights into plugin binary"
+        VERBATIM
+    )
+    target_sources(nx_litert_plugin PRIVATE "${_osnet_cpp}")
+    target_compile_definitions(nx_litert_plugin PRIVATE NX_HAS_EMBEDDED_OSNET=1)
+    message(STATUS "OSNet-x0.25 Re-ID embedding ENABLED: ${NX_OSNET_MODEL_PATH}")
+elseif(NX_EMBED_OSNET_REID)
+    message(STATUS "OSNet-x0.25 Re-ID weights not found at '${NX_OSNET_MODEL_PATH}'; building without embedded Re-ID (place model there or set -DNX_OSNET_MODEL_PATH=<path>).")
+endif()
 
 target_include_directories(nx_litert_plugin PRIVATE
     ${PLUGIN_SRC_DIR}

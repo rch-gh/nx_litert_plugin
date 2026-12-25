@@ -33,6 +33,8 @@ struct TrackedObject {
     bool has_dom_color = false;
     bool is_low_conf = false;
     bool is_predicted = false;
+    bool has_local_motion = true;
+    std::vector<float> reid_embedding;
 
     TrackedObject()
         : confidence(-1),
@@ -162,6 +164,7 @@ public:
           descriptor_fast(descriptor_fast_),
           ema_chroma_hist(!objs.empty() ? objs.back().chroma_hist : std::array<uint8_t, 16>{}),
           has_ema_chroma(!objs.empty() && objs.back().has_chroma),
+          reid_embedding(!objs.empty() ? objs.back().reid_embedding : std::vector<float>{}),
           lost(0),
           missed_inferences(0),
           last_seen_timestamp(!objs.empty() ? objs.back().timestamp : 0),
@@ -193,6 +196,7 @@ public:
     bool has_descriptor_stats = false;
     std::array<uint8_t, 16> ema_chroma_hist{};
     bool has_ema_chroma = false;
+    std::vector<float> reid_embedding;
     KalmanBoxFilter kf;
     size_t lost;
     size_t missed_inferences;

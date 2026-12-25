@@ -187,6 +187,29 @@ float RectIoU(const Rect& a, const Rect& b) {
 
 // Intersection over minimum area: catches nested/containment occlusions (e.g. a smaller
 // or farther person behind a closer person or vehicle) where standard IoU stays low.
+float RectGIoU(const Rect& a, const Rect& b) {
+    const int x1 = std::max(a.x, b.x);
+    const int y1 = std::max(a.y, b.y);
+    const int x2 = std::min(a.x + a.width, b.x + b.width);
+    const int y2 = std::min(a.y + a.height, b.y + b.height);
+    const float inter = (x2 > x1 && y2 > y1)
+        ? static_cast<float>((x2 - x1) * (y2 - y1))
+        : 0.0f;
+    const float areaA = static_cast<float>(std::max(0, a.width) * std::max(0, a.height));
+    const float areaB = static_cast<float>(std::max(0, b.width) * std::max(0, b.height));
+    const float uni = areaA + areaB - inter;
+    const float iou = (uni > 0.0f) ? (inter / uni) : 0.0f;
+
+    const int cx1 = std::min(a.x, b.x);
+    const int cy1 = std::min(a.y, b.y);
+    const int cx2 = std::max(a.x + a.width, b.x + b.width);
+    const int cy2 = std::max(a.y + a.height, b.y + b.height);
+    const float encArea = static_cast<float>(std::max(0, cx2 - cx1) * std::max(0, cy2 - cy1));
+    if (encArea <= 0.0f)
+        return iou;
+    return iou - (encArea - uni) / encArea;
+}
+
 float RectIoMin(const Rect& a, const Rect& b) {
     const int x1 = std::max(a.x, b.x);
     const int y1 = std::max(a.y, b.y);
@@ -227,6 +250,22 @@ inline bool AreClassesCompatible(int a, int b) {
     if (IsMammalAnimal(a) && IsMammalAnimal(b))
         return true;
     return false;
+}
+
+float ReidCosineSimilarity(const std::vector<float>& a,
+                           const std::vector<float>& b) {
+    if (a.empty() || a.size() != b.size())
+        return 0.0f;
+    float dot = 0.0f;
+    float na = 0.0f;
+    float nb = 0.0f;
+    for (size_t i = 0; i < a.size(); ++i) {
+        dot += a[i] * b[i];
+        na += a[i] * a[i];
+        nb += b[i] * b[i];
+    }
+    const float denom = std::sqrt(na * nb);
+    return (denom > 1e-6f) ? std::clamp(0.5f * (1.0f + (dot / denom)), 0.0f, 1.0f) : 0.0f;
 }
 
 float ChromaSimilarity(const std::array<uint8_t, 16>& histA,
@@ -608,8 +647,86 @@ void TrackerByMatching::process(const Mat& frame,
         }
 
         if (!filtered_low_dets.empty()) {
+            std::vector<Mat> low_descriptors;
+            if (descriptor_fast_)
+                ComputeFastDesciptors(frame, filtered_low_dets, low_descriptors);
+            else
+                low_descriptors.resize(filtered_low_dets.size());
+
+            MatchTemplateDistance* matchDist = match_dist_fast_;
+            std::vector<MatchTemplateDistance::DescriptorStats> lowDetStats;
+            if (matchDist) {
+                lowDetStats.resize(filtered_low_dets.size());
+                for (size_t j = 0; j < filtered_low_dets.size(); ++j) {
+                    if (!low_descriptors[j].empty())
+                        lowDetStats[j] = MatchTemplateDistance::computeStats(low_descriptors[j]);
+                }
+            }
+
             std::vector<size_t> rem_tracks(unmatched_tracks.begin(), unmatched_tracks.end());
-            ComputeIoUDissimilarity(rem_tracks, filtered_low_dets, iou_dissim_scratch_);
+            const int lowRows = static_cast<int>(rem_tracks.size());
+            const int lowCols = static_cast<int>(filtered_low_dets.size());
+            if (iou_dissim_scratch_.empty() || iou_dissim_scratch_.rows != lowRows ||
+                iou_dissim_scratch_.cols != lowCols || iou_dissim_scratch_.dtype != DataType::F32) {
+                iou_dissim_scratch_ = Mat(lowRows, lowCols, DataType::F32, 1);
+            }
+
+            for (int i = 0; i < lowRows; ++i) {
+                auto* ptr = iou_dissim_scratch_.ptr<float>(i);
+                const Track& track = tracks_.at(rem_tracks[static_cast<size_t>(i)]);
+                const int trk_class = track.objects.back().class_id;
+                const Rect& trk_rect = track.predicted_rect;
+                const float trk_cx = static_cast<float>(trk_rect.x) + 0.5f * static_cast<float>(trk_rect.width);
+                const float trk_cy = static_cast<float>(trk_rect.y) + 0.5f * static_cast<float>(trk_rect.height);
+                const float trk_diag_sq = std::max(4.0f,
+                    static_cast<float>(trk_rect.width) * static_cast<float>(trk_rect.width) +
+                    static_cast<float>(trk_rect.height) * static_cast<float>(trk_rect.height));
+
+                for (int j = 0; j < lowCols; ++j) {
+                    const TrackedObject& det = filtered_low_dets[static_cast<size_t>(j)];
+                    if (!AreClassesCompatible(trk_class, det.class_id)) {
+                        ptr[j] = kInvalidCost;
+                        continue;
+                    }
+                    if (track.has_ema_chroma && det.has_chroma &&
+                        ChromaSimilarity(track.ema_chroma_hist, det.chroma_hist) < 0.35f) {
+                        ptr[j] = kInvalidCost;
+                        continue;
+                    }
+
+                    const float iou = RectIoU(trk_rect, det.rect);
+                    if (iou >= params_.low_conf_iou_thr) {
+                        ptr[j] = 1.0f - iou;
+                        continue;
+                    }
+
+                    // Path + luma continuation: keep tracking confirmed objects whose confidence dipped
+                    // when predicted path and Y-plane ZNCC appearance still agree.
+                    const float det_cx = static_cast<float>(det.rect.x) + 0.5f * static_cast<float>(det.rect.width);
+                    const float det_cy = static_cast<float>(det.rect.y) + 0.5f * static_cast<float>(det.rect.height);
+                    const float dx = trk_cx - det_cx;
+                    const float dy = trk_cy - det_cy;
+                    const float dist_sq_norm = (dx * dx + dy * dy) / trk_diag_sq;
+                    const bool path_ok = dist_sq_norm <= 2.5f &&
+                        (iou >= 0.15f || RectIoMin(trk_rect, det.rect) >= 0.25f);
+                    if (path_ok && matchDist && !track.descriptor_fast.empty() &&
+                        !low_descriptors[static_cast<size_t>(j)].empty()) {
+                        const float luma_sim = std::clamp(
+                            1.0f - matchDist->computeWithStats(
+                                track.descriptor_fast, track.descriptor_stats,
+                                low_descriptors[static_cast<size_t>(j)],
+                                lowDetStats[static_cast<size_t>(j)]),
+                            0.0f, 1.0f);
+                        if (luma_sim >= 0.50f) {
+                            const float giou_sim = std::clamp(0.5f * (RectGIoU(trk_rect, det.rect) + 1.0f), 0.0f, 1.0f);
+                            const float combined_sim = 0.55f * luma_sim + 0.45f * std::max(iou, giou_sim);
+                            ptr[j] = 1.0f - combined_sim;
+                            continue;
+                        }
+                    }
+                    ptr[j] = kInvalidCost;
+                }
+            }
 
             const auto assignment = km_solver_.Solve(iou_dissim_scratch_);
             for (size_t i = 0; i < rem_tracks.size(); ++i) {
@@ -621,20 +738,17 @@ void TrackerByMatching::process(const Mat& frame,
                 if (cost >= kInvalidCost * 0.5f)
                     continue;
 
-                const float iou = 1.0f - cost;
-                if (iou >= params_.low_conf_iou_thr) {
-                    const size_t track_id = rem_tracks[i];
-                    // Do not update appearance templates on low-confidence (likely occluded) detections,
-                    // and increase Kalman measurement noise to avoid corrupting velocity.
-                    AppendToTrack(
-                        track_id,
-                        filtered_low_dets[det_idx],
-                        Mat(),
-                        iou,
-                        /*update_appearance*/ false,
-                        /*kf_noise_scale*/ 3.0f);
-                    unmatched_tracks.erase(track_id);
-                }
+                const size_t track_id = rem_tracks[i];
+                // Do not update appearance templates on low-confidence detections,
+                // and increase Kalman measurement noise to avoid corrupting velocity.
+                AppendToTrack(
+                    track_id,
+                    filtered_low_dets[det_idx],
+                    Mat(),
+                    1.0f - cost,
+                    /*update_appearance*/ false,
+                    /*kf_noise_scale*/ 2.5f);
+                unmatched_tracks.erase(track_id);
             }
         }
     }
@@ -756,6 +870,12 @@ void TrackerByMatching::process(const Mat& frame,
                         ? ChromaSimilarity(trk.ema_chroma_hist, det.chroma_hist)
                         : 0.0f;
 
+                    const bool has_reid = !trk.reid_embedding.empty() &&
+                        trk.reid_embedding.size() == det.reid_embedding.size();
+                    const float reid_sim = has_reid
+                        ? ReidCosineSimilarity(trk.reid_embedding, det.reid_embedding)
+                        : 0.0f;
+
                     float app_sim = 0.5f;
                     if (has_luma && has_chroma)
                         app_sim = 0.55f * luma_sim + 0.45f * chroma_sim;
@@ -764,14 +884,24 @@ void TrackerByMatching::process(const Mat& frame,
                     else if (has_chroma)
                         app_sim = chroma_sim;
 
+                    if (has_reid) {
+                        app_sim = (has_luma || has_chroma)
+                            ? (0.35f * app_sim + 0.65f * reid_sim)
+                            : reid_sim;
+                    }
+
                     if (is_ambiguous) {
-                        if ((has_luma || has_chroma) && app_sim < 0.30f) {
+                        if (has_reid && reid_sim < 0.62f) {
                             ptr[j] = kInvalidCost;
                             continue;
                         }
-                        const float sim = 0.40f * std::exp(-0.30f * best_dist_sq) +
-                                          0.45f * app_sim +
-                                          0.15f * shp;
+                        if ((has_luma || has_chroma || has_reid) && app_sim < 0.30f) {
+                            ptr[j] = kInvalidCost;
+                            continue;
+                        }
+                        const float sim = (has_reid ? 0.30f : 0.40f) * std::exp(-0.30f * best_dist_sq) +
+                                          (has_reid ? 0.60f : 0.45f) * app_sim +
+                                          (has_reid ? 0.10f : 0.15f) * shp;
                         ptr[j] = (sim >= 0.52f) ? std::max(0.0f, 1.0f - sim) : kInvalidCost;
                     } else {
                         // Unambiguous recovery: favor Kalman/last-observed proximity + shape + chroma
@@ -958,6 +1088,13 @@ void TrackerByMatching::ComputeBotSortDissimilarity(
             track.has_descriptor_stats = true;
         }
 
+        // Precompute inverse 4x4 Kalman innovation covariance once per track for Mahalanobis gating.
+        std::array<float, 16> sInv{};
+        const bool has_maha = track.kf.computeInnovationInverse(sInv, track_is_crowded[i] ? 1.5f : 1.0f);
+        const float max_maha_d2 = (track.length == 1 || track.missed_inferences > 0)
+            ? 25.0f
+            : (track_is_crowded[i] ? 11.07f : 18.47f); // relaxed for fast/erratic motion; tighter when crowded
+
         for (size_t j = 0; j < detections.size(); ++j) {
             const TrackedObject& det = detections[j];
             if (!AreClassesCompatible(last_det.class_id, det.class_id)) {
@@ -972,20 +1109,24 @@ void TrackerByMatching::ComputeBotSortDissimilarity(
             const float dy = trk_cy - det_cy;
             const float dist_sq_norm = (dx * dx + dy * dy) / trk_diag_sq;
 
-            // Spatial gate: disallow impossible pairs before Hungarian assignment.
-            // Allow wider radius on length==1 (velocity not yet estimated), missed tracks,
-            // or non-crowded tracks moving across sparse-FPS inference gaps.
+            // Spatial gate: combine Kalman Mahalanobis covariance gating (when available)
+            // with normalized Euclidean fallback before Hungarian assignment.
             const float max_dist_sq = (track.length == 1 || track.missed_inferences > 0)
                 ? 4.5f
                 : (track_is_crowded[i] ? 1.75f : 2.75f);
-            if (iou < params_.iou_gate_thr && dist_sq_norm > max_dist_sq) {
-                ptr[j] = kInvalidCost;
-                continue;
+            if (iou < params_.iou_gate_thr) {
+                if (dist_sq_norm > max_dist_sq) {
+                    ptr[j] = kInvalidCost;
+                    continue;
+                }
+                if (has_maha && track.kf.mahalanobisDistanceSq(det.rect, sInv) > max_maha_d2) {
+                    ptr[j] = kInvalidCost;
+                    continue;
+                }
             }
 
-            const float spatial_sim = (iou > 0.0f)
-                ? iou
-                : (0.55f * std::exp(-0.35f * dist_sq_norm));
+            const float giou_sim = std::clamp(0.5f * (RectGIoU(trk_rect, det.rect) + 1.0f), 0.0f, 1.0f);
+            const float spatial_sim = (iou > 0.0f) ? iou : (0.65f * giou_sim);
 
             float luma_sim = spatial_sim;
             if (matchDist && !track.descriptor_fast.empty() && !descriptors_fast[j].empty()) {
@@ -1005,10 +1146,23 @@ void TrackerByMatching::ComputeBotSortDissimilarity(
                     ? (0.55f * luma_sim + 0.45f * chroma_sim)
                     : chroma_sim;
             }
+            const bool has_reid = !track.reid_embedding.empty() &&
+                track.reid_embedding.size() == det.reid_embedding.size();
+            float reid_sim = 0.0f;
+            if (has_reid) {
+                reid_sim = ReidCosineSimilarity(track.reid_embedding, det.reid_embedding);
+                if (track_is_crowded[i] && reid_sim < 0.58f) {
+                    ptr[j] = kInvalidCost;
+                    continue;
+                }
+                app_sim = (has_luma || has_chroma)
+                    ? (0.45f * app_sim + 0.55f * reid_sim)
+                    : reid_sim;
+            }
 
             // Under occlusion/overlap, prevent an occluded track from stealing a visually
             // mismatched foreground detection purely on spatial overlap.
-            if (track_is_crowded[i] && (has_luma || has_chroma) && app_sim < 0.22f) {
+            if (track_is_crowded[i] && (has_luma || has_chroma || has_reid) && app_sim < 0.22f) {
                 ptr[j] = kInvalidCost;
                 continue;
             }
@@ -1188,6 +1342,24 @@ void TrackerByMatching::AppendToTrack(size_t track_id,
                 cur_track.ema_chroma_hist[k] = static_cast<uint8_t>(
                     (static_cast<int>(cur_track.ema_chroma_hist[k]) * 3 +
                      static_cast<int>(detection.chroma_hist[k]) + 2) >> 2);
+            }
+        }
+    }
+    if (update_appearance && match_conf >= 0.45f && !detection.reid_embedding.empty()) {
+        if (cur_track.reid_embedding.size() != detection.reid_embedding.size()) {
+            cur_track.reid_embedding = detection.reid_embedding;
+        } else {
+            float norm_sq = 0.0f;
+            for (size_t k = 0; k < cur_track.reid_embedding.size(); ++k) {
+                const float v = 0.75f * cur_track.reid_embedding[k] + 0.25f * detection.reid_embedding[k];
+                cur_track.reid_embedding[k] = v;
+                norm_sq += v * v;
+            }
+            const float norm = std::sqrt(norm_sq);
+            if (norm > 1e-6f) {
+                const float inv_norm = 1.0f / norm;
+                for (float& v : cur_track.reid_embedding)
+                    v *= inv_norm;
             }
         }
     }

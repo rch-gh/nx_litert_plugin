@@ -73,11 +73,13 @@ struct Detection
     bool isStationary = false;
     bool isLowConfidence = false;
     bool isPredicted = false;
+    bool hasLocalMotion = true;
     float bestShotScore = 0.0F;
     uint8_t domR = 0;
     uint8_t domG = 0;
     uint8_t domB = 0;
     bool hasDominantColor = false;
+    std::vector<float> reidEmbedding;
 };
 
 using DetectionConstPtr = std::shared_ptr<const Detection>;

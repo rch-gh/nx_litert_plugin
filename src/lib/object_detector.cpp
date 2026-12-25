@@ -74,7 +74,7 @@ float computeIoU(const Rect& a, const Rect& b)
     return unionArea > 0.0F ? (interArea / unionArea) : 0.0F;
 }
 
-constexpr float kByteTrackLowConfFloor = 0.35F;
+constexpr float kByteTrackLowConfFloor = 0.20F;
 
 float classConfidenceThreshold(const CocoClassInfo* info, const Config& config)
 {
@@ -673,13 +673,14 @@ void ObjectDetector::onModelLoaded()
 DetectionList ObjectDetector::run(
     const Frame& frame,
     RunStats* outStats,
-    const std::optional<NormalizedCropRoi>& cropRoi)
+    const std::optional<NormalizedCropRoi>& cropRoi,
+    int priority)
 {
     if (outStats)
         *outStats = {};
     try
     {
-        return runImpl(frame, outStats, cropRoi);
+        return runImpl(frame, outStats, cropRoi, priority);
     }
     catch (const std::exception& e)
     {
@@ -1115,7 +1116,8 @@ DetectionList ObjectDetector::postprocessYolo26(int64_t timestampUs, const tflit
 DetectionList ObjectDetector::runImpl(
     const Frame& frame,
     RunStats* outStats,
-    const std::optional<NormalizedCropRoi>& cropRoi)
+    const std::optional<NormalizedCropRoi>& cropRoi,
+    int priority)
 {
     if (!m_config)
         throw InferenceError("Config is not set.");
@@ -1127,15 +1129,7 @@ DetectionList ObjectDetector::runImpl(
     using namespace std::chrono;
     const auto startTime = high_resolution_clock::now();
 
-    auto slot = InferenceScheduler::instance().acquire(
-        m_config->accelerator, m_config->threadCount);
-    if (!slot)
-    {
-        if (outStats)
-            outStats->backpressureSkipped = true;
-        return {};
-    }
-
+    // Overlap CPU preprocessing (crop/resize/I420->RGB) with any in-flight inference on another camera.
     auto interp = m_pipeline->checkout();
     const auto preStart = high_resolution_clock::now();
     preprocessFrame(frame, interp.get(), cropRoi);
@@ -1145,6 +1139,15 @@ DetectionList ObjectDetector::runImpl(
         outStats->preprocessed = true;
         outStats->cropped = !m_activeCrop.isFullFrame();
         outStats->preprocessUs = duration_cast<microseconds>(preEnd - preStart).count();
+    }
+
+    auto slot = InferenceScheduler::instance().acquire(
+        m_config->accelerator, m_config->threadCount, priority);
+    if (!slot)
+    {
+        if (outStats)
+            outStats->backpressureSkipped = true;
+        return {};
     }
 
     const auto inferStart = high_resolution_clock::now();

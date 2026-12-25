@@ -35,7 +35,8 @@ void Track::addDetection(
     const DetectionPtr& detection,
     bool isTrackStarted,
     float boxSmoothingFactor,
-    int64_t stationaryDurationUs)
+    int64_t stationaryDurationUs,
+    bool fromCroppedInference)
 {
     const size_t maxHistory = m_maxDetectionCount > 0
         ? static_cast<size_t>(m_maxDetectionCount)
@@ -52,6 +53,21 @@ void Track::addDetection(
             else if (m_status == Status::started)
                 m_status = Status::active;
             detection->isStationary = m_isStationary;
+            if (m_isStationary && m_hasAnchor)
+                detection->boundingBox = m_anchorBox;
+            if (m_dominantClassId >= 0)
+            {
+                if (const CocoClassInfo* domInfo = findCocoClassInfo(m_dominantClassId))
+                {
+                    detection->classId = domInfo->classId;
+                    detection->objectTypeId = domInfo->objectTypeId;
+                    detection->subType = m_classLocked ? domInfo->subType : "";
+                }
+            }
+            else if (!m_classLocked)
+            {
+                detection->subType.clear();
+            }
             return;
         }
 
@@ -64,8 +80,10 @@ void Track::addDetection(
         else if (m_status == Status::started)
             m_status = Status::active;
 
-        // Confidence-weighted class/subType stabilization per track (flat vector avoids hash-map churn).
-        const float classWeight = detection->isLowConfidence ? (0.5F * detection->confidence) : detection->confidence;
+        // Confidence-squared class/subType stabilization with hysteresis and statistical lock.
+        const float conf = std::clamp(detection->confidence, 0.0F, 1.0F);
+        const float classWeight = detection->isLowConfidence ? (0.25F * conf * conf) : (conf * conf);
+        m_totalClassScore += classWeight;
         float accScore = 0.0F;
         bool foundClass = false;
         for (auto& entry : m_classScoreHist)
@@ -83,19 +101,37 @@ void Track::addDetection(
             m_classScoreHist.emplace_back(detection->classId, classWeight);
             accScore = classWeight;
         }
-        if (accScore > m_dominantClassScore)
+        if (m_dominantClassId < 0)
+        {
+            m_dominantClassId = detection->classId;
+            m_dominantClassScore = accScore;
+        }
+        else if (detection->classId == m_dominantClassId)
         {
             m_dominantClassScore = accScore;
-            m_dominantClassId = detection->classId;
         }
-        if (m_dominantClassId >= 0 && m_dominantClassId != detection->classId)
+        else if (!m_classLocked && accScore > m_dominantClassScore * 1.35F)
+        {
+            m_dominantClassId = detection->classId;
+            m_dominantClassScore = accScore;
+        }
+        if (!m_classLocked &&
+            (m_hitCount >= 5 || (!detection->isLowConfidence && conf >= 0.85F)))
+        {
+            m_classLocked = true;
+        }
+        if (m_dominantClassId >= 0)
         {
             if (const CocoClassInfo* domInfo = findCocoClassInfo(m_dominantClassId))
             {
                 detection->classId = domInfo->classId;
                 detection->objectTypeId = domInfo->objectTypeId;
-                detection->subType = domInfo->subType;
+                detection->subType = m_classLocked ? domInfo->subType : "";
             }
+        }
+        else if (!m_classLocked)
+        {
+            detection->subType.clear();
         }
 
         const Rect rawBoundingBox = detection->boundingBox;
@@ -127,8 +163,12 @@ void Track::addDetection(
         if (!m_hasAnchor)
         {
             m_anchorCentroid = centroid;
+            m_anchorBox = detection->boundingBox;
             m_anchorTimestampUs = timestampUs;
+            m_moveDebounceCount = 0;
             m_hasAnchor = true;
+            if (!fromCroppedInference)
+                m_isStationary = true;
         }
         else
         {
@@ -141,22 +181,55 @@ void Track::addDetection(
             const float threshY = std::max(0.025F, 0.22F * boxH) * hysteresis;
             const float normDx = (centroid.x() - m_anchorCentroid.x()) / threshX;
             const float normDy = (centroid.y() - m_anchorCentroid.y()) / threshY;
-            if ((normDx * normDx + normDy * normDy) > 1.0F)
+
+            const float ix1 = std::max(m_anchorBox.min_corner().x(), detection->boundingBox.min_corner().x());
+            const float iy1 = std::max(m_anchorBox.min_corner().y(), detection->boundingBox.min_corner().y());
+            const float ix2 = std::min(m_anchorBox.max_corner().x(), detection->boundingBox.max_corner().x());
+            const float iy2 = std::min(m_anchorBox.max_corner().y(), detection->boundingBox.max_corner().y());
+            const float inter = (ix2 > ix1 && iy2 > iy1) ? ((ix2 - ix1) * (iy2 - iy1)) : 0.0F;
+            const float anchorArea = std::max(0.0F, m_anchorBox.max_corner().x() - m_anchorBox.min_corner().x()) *
+                                     std::max(0.0F, m_anchorBox.max_corner().y() - m_anchorBox.min_corner().y());
+            const float curArea = boxW * boxH;
+            const float uni = anchorArea + curArea - inter;
+            const float anchorIou = uni > 0.0F ? (inter / uni) : 0.0F;
+            const float iouBreakThr = m_isStationary ? 0.55F : 0.65F;
+
+            const bool displaced = ((normDx * normDx + normDy * normDy) > 1.0F) && (anchorIou < iouBreakThr);
+            if (displaced && (!m_isStationary || fromCroppedInference))
             {
-                m_anchorCentroid = centroid;
-                m_anchorTimestampUs = timestampUs;
-                m_isStationary = false;
-                m_stoppedEventEmitted = false;
-            }
-            else if (timestampUs - m_anchorTimestampUs >= stationaryDurationUs)
-            {
-                m_isStationary = true;
-                if (!m_stoppedEventEmitted)
+                if (++m_moveDebounceCount >= 3)
                 {
-                    m_stoppedEventPending = true;
-                    m_stoppedEventEmitted = true;
+                    m_anchorCentroid = centroid;
+                    m_anchorBox = detection->boundingBox;
+                    m_anchorTimestampUs = timestampUs;
+                    m_moveDebounceCount = 0;
+                    m_isStationary = false;
+                    m_stoppedEventEmitted = false;
+                    if (m_stoppedEventActive)
+                    {
+                        m_stoppedEventFinishPending = true;
+                        m_stoppedEventActive = false;
+                    }
                 }
             }
+            else
+            {
+                m_moveDebounceCount = 0;
+                if (timestampUs - m_anchorTimestampUs >= stationaryDurationUs)
+                {
+                    m_isStationary = true;
+                    if (!m_stoppedEventEmitted)
+                    {
+                        m_stoppedEventPending = true;
+                        m_stoppedEventActive = true;
+                        m_stoppedEventEmitted = true;
+                    }
+                }
+            }
+
+            // Hold bounding box pinned to anchor while stationary across both inferred and coasted frames.
+            if (m_isStationary && m_hasAnchor)
+                detection->boundingBox = m_anchorBox;
         }
         detection->isStationary = m_isStationary;
 
@@ -198,6 +271,14 @@ bool Track::consumeStoppedEvent()
     return true;
 }
 
+bool Track::consumeStoppedFinishEvent()
+{
+    if (!m_stoppedEventFinishPending)
+        return false;
+    m_stoppedEventFinishPending = false;
+    return true;
+}
+
 void Track::activate()
 {
     m_status = Status::active;
@@ -206,6 +287,11 @@ void Track::activate()
 void Track::finish()
 {
     m_status = Status::finished;
+    if (m_stoppedEventActive)
+    {
+        m_stoppedEventFinishPending = true;
+        m_stoppedEventActive = false;
+    }
 
     if (!m_confirmed || m_bestShot || detections.empty())
         return;

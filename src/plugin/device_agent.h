@@ -56,14 +56,21 @@ public:
         struct TrackVisualInfo
         {
             uint64_t id = 0;
+            std::string idStr;
             std::string color = "Green";
+            std::string colorName = "Green";
             std::string objectTypeId;
             Rect lastBox = {{0.0F, 0.0F}, {0.0F, 0.0F}};
             uint8_t domR = 0;
             uint8_t domG = 0;
             uint8_t domB = 0;
+            uint8_t reportedR = 0;
+            uint8_t reportedG = 0;
+            uint8_t reportedB = 0;
+            int colorSamples = 0;
             bool hasDomColor = false;
             int confidencePct = -1;
+            std::string confidenceStr;
         };
 
         struct RetiredTrackEntry
@@ -81,7 +88,7 @@ public:
         std::unordered_map<nx::sdk::Uuid, TrackVisualInfo, UuidHash> infoByTrack;
         std::deque<nx::sdk::Uuid> trackOrder;
         std::unordered_map<std::string, size_t> nextIndexByType;
-        std::unordered_set<uint64_t> activeIds;
+        std::unordered_map<std::string, std::unordered_set<uint64_t>> activeIdsByType;
         std::deque<RetiredTrackEntry> retiredIds;
 
         void reset() noexcept
@@ -89,7 +96,7 @@ public:
             infoByTrack.clear();
             trackOrder.clear();
             nextIndexByType.clear();
-            activeIds.clear();
+            activeIdsByType.clear();
             retiredIds.clear();
         }
 
@@ -114,7 +121,7 @@ public:
                     {
                         if (infoIt->second.id > 0)
                         {
-                            activeIds.erase(infoIt->second.id);
+                            activeIdsByType[infoIt->second.objectTypeId].erase(infoIt->second.id);
                             retiredIds.push_back(RetiredTrackEntry{
                                 infoIt->second.id,
                                 nowUs,
@@ -223,9 +230,14 @@ private:
         }
     };
 
+    static constexpr int kLumaGridW = 64;
+    static constexpr int kLumaGridH = 36;
+    using LumaGrid = std::array<uint8_t, kLumaGridW * kLumaGridH>;
+
     bool needToDetectObjects(
         int64_t frameTimestampUs,
         const Frame& frame,
+        const LumaGrid* precomputedLuma = nullptr,
         std::vector<uint8_t>* outMotionMask = nullptr,
         std::optional<NormalizedCropRoi>* outMotionBounds = nullptr,
         bool* outResetMotionHistory = nullptr,
@@ -234,6 +246,8 @@ private:
     float computeLumaMotion(
         const Frame& frame,
         const std::optional<NormalizedCropRoi>& roiFilter,
+        const std::vector<NormalizedCropRoi>& ignoreBoxes,
+        const LumaGrid* precomputedLuma = nullptr,
         std::vector<uint8_t>* outMask = nullptr,
         std::optional<NormalizedCropRoi>* outBounds = nullptr) noexcept;
 
@@ -249,20 +263,20 @@ private:
 private:
     struct BufferedYuvFrame
     {
+        nx::sdk::Ptr<const sdk::analytics::IUncompressedVideoFrame> nxFrame;
         int width = 0;
         int height = 0;
         int64_t timestampUs = 0;
         int64_t frameIndex = 0;
-        int yStride = 0;
-        int uStride = 0;
-        int vStride = 0;
-        std::vector<uint8_t> yData;
-        std::vector<uint8_t> uData;
-        std::vector<uint8_t> vData;
+        bool hasLumaSample = false;
+        LumaGrid lumaSample{};
         std::chrono::steady_clock::time_point enqueuedAt{};
     };
 
-    void bufferFrameLocked(const sdk::analytics::IUncompressedVideoFrame* nxFrame, int64_t frameIndex) noexcept;
+    void bufferFrameLocked(
+        nx::sdk::Ptr<const sdk::analytics::IUncompressedVideoFrame> nxFrame,
+        int64_t frameIndex,
+        const LumaGrid* peekedLuma = nullptr) noexcept;
     void processBufferedFrame(BufferedYuvFrame& buffered) noexcept;
     void applyPendingConfig(
         const std::shared_ptr<const Config>& newConfig,
@@ -291,6 +305,9 @@ private:
     std::atomic<bool> m_activeForProcessing{false};
     std::atomic<bool> m_hasActiveTracks{false};
     std::atomic<bool> m_backoffActive{false};
+    std::atomic<bool> m_motionIdle{false};
+    std::atomic<float> m_minMotionPctAtomic{0.5F};
+    std::atomic<float> m_maxMotionPctAtomic{80.0F};
     std::atomic<int64_t> m_nextInferenceTsAtomic{0};
     int64_t m_lastEnqueuedTimestampUs = 0;
     std::atomic<int> m_activeModelType{-1};
@@ -302,7 +319,7 @@ private:
     int64_t m_newestFrameTimestampUs = 0;
     int64_t m_nextEnqueueFrameIndex = 0;
     std::deque<BufferedYuvFrame> m_frameBuffer;
-    std::vector<BufferedYuvFrame> m_recycledFrameBuffers;
+    std::vector<NormalizedCropRoi> m_stationaryBoxes;
     float m_fps = 30.0F;
     int m_detectionFrequencyFps = 5;
     int64_t m_nextInferenceTimestampUs = 0;
@@ -310,10 +327,15 @@ private:
     int m_emptyDetectionStreak = 0;
     std::vector<uint8_t> m_currentMotionMask;
     std::vector<uint8_t> m_previousMotionMask;
-    static constexpr int kLumaGridW = 64;
-    static constexpr int kLumaGridH = 36;
-    std::array<uint8_t, kLumaGridW * kLumaGridH> m_prevLumaSample{};
-    std::array<uint8_t, kLumaGridW * kLumaGridH> m_curLumaSample{};
+    int64_t m_previousMotionMaskTsUs = 0;
+    LumaGrid m_prevLumaSample{};
+    LumaGrid m_curLumaSample{};
+    LumaGrid m_peekPrevLumaSample{};
+    bool m_hasPeekLumaSample = false;
+    int m_peekLumaFrameW = 0;
+    int m_peekLumaFrameH = 0;
+    std::array<float, kLumaGridW * kLumaGridH> m_cellNoiseEma{};
+    bool m_wasMotionIdle = false;
     bool m_hasPrevLumaSample = false;
     int m_prevLumaFrameW = 0;
     int m_prevLumaFrameH = 0;

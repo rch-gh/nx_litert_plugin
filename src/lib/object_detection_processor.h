@@ -10,6 +10,7 @@
 
 #include "config.h"
 #include "object_detector.h"
+#include "reid_embedder.h"
 #include "roi_processor.h"
 #include "track.h"
 #include "status.h"
@@ -46,17 +47,29 @@ public:
     Result run(
         const Frame& frame,
         bool needToDetectObjects,
-        const std::optional<NormalizedCropRoi>& cropRoi = std::nullopt);
+        const std::optional<NormalizedCropRoi>& cropRoi = std::nullopt,
+        int priority = 0,
+        const std::vector<uint8_t>* motionMask = nullptr,
+        int motionGridW = 0,
+        int motionGridH = 0);
     void advanceMissedFrames(size_t missedFrames);
     Result resetOnStreamDiscontinuity();
     void setConfig(const std::shared_ptr<const Config> config);
     void setFps(float fps);
     bool isTerminated() const { return m_terminated; };
     bool hasActiveTracks() const { return m_personTracker && m_personTracker->hasActiveTracks(); }
+    size_t activeTrackCount() const noexcept { return m_personTracker ? m_personTracker->activeTrackCount() : 0; }
     bool areAllTracksStationary() const noexcept { return m_personTracker && m_personTracker->areAllTracksStationary(); }
     std::optional<NormalizedCropRoi> activeTracksBounds() const noexcept
     {
         return m_personTracker ? m_personTracker->activeTracksBounds() : std::nullopt;
+    }
+    void fillStationaryTrackBounds(std::vector<NormalizedCropRoi>& out) const
+    {
+        if (m_personTracker)
+            m_personTracker->fillStationaryTrackBounds(out);
+        else
+            out.clear();
     }
     bool isTrackActive(const nx::sdk::Uuid& trackId) const { return m_personTracker && m_personTracker->isTrackActive(trackId); }
     void reinitializeObjectTrackerOnFrameSizeChanges(const Frame &frame);
@@ -68,6 +81,7 @@ private:
     std::unique_ptr<ObjectDetector> m_objectDetector;
     std::unique_ptr<PersonTracker> m_personTracker;
     std::unique_ptr<RoiProcessor> m_roiProcessor;
+    ReidEmbedder* m_reidEmbedder = nullptr;
     std::shared_ptr<const Config> m_config;
     std::filesystem::path m_modelDir;
     bool m_terminated = false;
