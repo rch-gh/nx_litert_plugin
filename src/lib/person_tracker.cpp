@@ -360,6 +360,26 @@ std::optional<NormalizedCropRoi> PersonTracker::activeTracksBounds() const noexc
     return bounds;
 }
 
+std::optional<NormalizedCropRoi> PersonTracker::movingTracksBounds() const noexcept
+{
+    NormalizedCropRoi bounds{1.0F, 1.0F, 0.0F, 0.0F};
+    bool any = false;
+    for (const auto& pair : m_tracks)
+    {
+        if (!pair.second || pair.second->isStationary() || pair.second->detections.empty())
+            continue;
+        const auto& box = pair.second->detections.back()->boundingBox;
+        bounds.xMin = std::min(bounds.xMin, std::clamp(box.min_corner().x(), 0.0F, 1.0F));
+        bounds.yMin = std::min(bounds.yMin, std::clamp(box.min_corner().y(), 0.0F, 1.0F));
+        bounds.xMax = std::max(bounds.xMax, std::clamp(box.max_corner().x(), 0.0F, 1.0F));
+        bounds.yMax = std::max(bounds.yMax, std::clamp(box.max_corner().y(), 0.0F, 1.0F));
+        any = true;
+    }
+    if (!any || bounds.xMax <= bounds.xMin || bounds.yMax <= bounds.yMin)
+        return std::nullopt;
+    return bounds;
+}
+
 void PersonTracker::fillStationaryTrackBounds(std::vector<NormalizedCropRoi>& out) const
 {
     out.clear();

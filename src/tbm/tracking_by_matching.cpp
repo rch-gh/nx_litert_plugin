@@ -529,7 +529,11 @@ void TrackerByMatching::process(const Mat& frame,
     std::set<size_t> unmatched_high_dets;
     for (size_t i = 0; i < high_dets.size(); ++i)
         unmatched_high_dets.insert(i);
-    std::vector<Rect> matched_high_rects;
+    struct MatchedHighBox {
+        Rect rect;
+        int class_id;
+    };
+    std::vector<MatchedHighBox> matched_high_rects;
 
     // 4. Stage 1 (BoT-SORT-lite + Cascade Matching): match confirmed, recently-seen tracks
     // first so newly spawned or occluded tracks cannot steal an established track's detection.
@@ -606,7 +610,7 @@ void TrackerByMatching::process(const Mat& frame,
                         sim,
                         /*update_appearance*/ !is_crowded,
                         /*kf_noise_scale*/ is_crowded ? 2.5f : 1.0f);
-                    matched_high_rects.push_back(det_rect);
+                    matched_high_rects.push_back(MatchedHighBox{det_rect, det_cls});
                     unmatched_tracks.erase(track_id);
                     unmatched_high_dets.erase(det_idx);
                 }
@@ -623,8 +627,10 @@ void TrackerByMatching::process(const Mat& frame,
         filtered_low_dets.reserve(low_dets.size());
         for (const auto& det : low_dets) {
             bool overlapsMatched = false;
-            for (const Rect& mRect : matched_high_rects) {
-                if (RectIoU(det.rect, mRect) >= 0.45f || RectIoMin(det.rect, mRect) >= 0.50f) {
+            for (const MatchedHighBox& mBox : matched_high_rects) {
+                if (!AreClassesCompatible(mBox.class_id, det.class_id))
+                    continue;
+                if (RectIoU(det.rect, mBox.rect) >= 0.45f || RectIoMin(det.rect, mBox.rect) >= 0.50f) {
                     overlapsMatched = true;
                     break;
                 }
@@ -906,7 +912,7 @@ void TrackerByMatching::process(const Mat& frame,
                     } else {
                         // Unambiguous recovery: favor Kalman/last-observed proximity + shape + chroma
                         // so raw background-sensitive luma ZNCC doesn't break single-object tracks.
-                        const float soft_app = has_chroma ? chroma_sim : app_sim;
+                        const float soft_app = has_reid ? app_sim : (has_chroma ? chroma_sim : app_sim);
                         const float sim = 0.55f * std::exp(-0.25f * best_dist_sq) +
                                           0.25f * soft_app +
                                           0.20f * shp;
@@ -933,7 +939,7 @@ void TrackerByMatching::process(const Mat& frame,
                     1.0f - cost,
                     /*update_appearance*/ false,
                     /*kf_noise_scale*/ 2.5f);
-                matched_high_rects.push_back(high_dets[det_idx].rect);
+                matched_high_rects.push_back(MatchedHighBox{high_dets[det_idx].rect, high_dets[det_idx].class_id});
                 unmatched_tracks.erase(track_id);
                 unmatched_high_dets.erase(det_idx);
             }
@@ -946,12 +952,14 @@ void TrackerByMatching::process(const Mat& frame,
         const auto& det = high_dets[det_idx];
         const float det_area = static_cast<float>(std::max(1, det.rect.area()));
         bool is_duplicate = false;
-        for (const Rect& mRect : matched_high_rects) {
-            if (RectIoU(det.rect, mRect) >= 0.45f) {
+        for (const MatchedHighBox& mBox : matched_high_rects) {
+            if (!AreClassesCompatible(mBox.class_id, det.class_id))
+                continue;
+            if (RectIoU(det.rect, mBox.rect) >= 0.45f) {
                 is_duplicate = true;
                 break;
             }
-            const Rect inter = det.rect & mRect;
+            const Rect inter = det.rect & mBox.rect;
             if (static_cast<float>(inter.area()) / det_area >= 0.70f) {
                 is_duplicate = true;
                 break;

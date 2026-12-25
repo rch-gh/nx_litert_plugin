@@ -102,8 +102,10 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
             const int c1 = std::clamp(static_cast<int>(std::ceil(det->boundingBox.max_corner().x() * motionGridW)) - 1, c0, motionGridW - 1);
             const int r0 = std::clamp(static_cast<int>(std::floor(det->boundingBox.min_corner().y() * motionGridH)), 0, motionGridH - 1);
             const int r1 = std::clamp(static_cast<int>(std::ceil(det->boundingBox.max_corner().y() * motionGridH)) - 1, r0, motionGridH - 1);
-            bool hasMotion = false;
-            for (int gy = r0; gy <= r1 && !hasMotion; ++gy)
+            const int boxCells = std::max(1, (c1 - c0 + 1) * (r1 - r0 + 1));
+            const int requiredCells = (boxCells <= 4) ? 1 : 2;
+            int activeCells = 0;
+            for (int gy = r0; gy <= r1 && activeCells < requiredCells; ++gy)
             {
                 for (int gx = c0; gx <= c1; ++gx)
                 {
@@ -112,12 +114,12 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
                     if (byteIdx < motionMask->size() &&
                         ((*motionMask)[byteIdx] & static_cast<uint8_t>(1u << (idx % 8))) != 0)
                     {
-                        hasMotion = true;
-                        break;
+                        if (++activeCells >= requiredCells)
+                            break;
                     }
                 }
             }
-            det->hasLocalMotion = hasMotion;
+            det->hasLocalMotion = (activeCells >= requiredCells);
         }
     }
     else
@@ -138,7 +140,7 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
         size_t personCount = 0;
         for (const auto& det : detections)
         {
-            if (det && det->classId == 0 && !det->isLowConfidence)
+            if (det && det->classId == 0 && !det->isLowConfidence && det->hasLocalMotion)
                 ++personCount;
         }
         if (personCount >= 2 ||
@@ -147,7 +149,7 @@ ObjectDetectionProcessor::Result ObjectDetectionProcessor::run(
             const auto reidStart = std::chrono::high_resolution_clock::now();
             for (const auto& det : detections)
             {
-                if (det && det->classId == 0 && !det->isLowConfidence)
+                if (det && det->classId == 0 && !det->isLowConfidence && det->hasLocalMotion)
                     m_reidEmbedder->extractEmbedding(frame, det->boundingBox, det->reidEmbedding);
             }
             const auto reidEnd = std::chrono::high_resolution_clock::now();

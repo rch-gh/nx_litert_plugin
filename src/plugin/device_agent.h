@@ -19,6 +19,7 @@
 #include <nx/kit/debug.h>
 #include <nx/kit/utils.h>
 #include <nx/sdk/analytics/i_metadata_packet.h>
+#include <nx/sdk/analytics/i_motion_metadata_packet.h>
 #include <nx/sdk/analytics/helpers/consuming_device_agent.h>
 #include <nx/sdk/analytics/helpers/event_metadata.h>
 #include <nx/sdk/analytics/helpers/event_metadata_packet.h>
@@ -155,6 +156,9 @@ public:
 protected:
     virtual std::string manifestString() const noexcept override;
     virtual nx::sdk::Result<const nx::sdk::ISettingsResponse*> settingsReceived() override;
+    virtual void doPushDataPacket(
+        nx::sdk::Result<void>* outResult,
+        nx::sdk::analytics::IDataPacket* dataPacket) override;
     virtual bool pushUncompressedVideoFrame(
         nx::sdk::Ptr<const nx::sdk::analytics::IUncompressedVideoFrame> videoFrame) noexcept override;
     virtual void doSetNeededMetadataTypes(
@@ -199,6 +203,7 @@ private:
         int64_t skippedNoLumaMotion = 0;
         int64_t skippedIdenticalMask = 0;
         int64_t skippedBackpressure = 0;
+        int64_t droppedNvrOrphans = 0;
         std::chrono::steady_clock::time_point lastReportTime{};
 
         void reset(std::chrono::steady_clock::time_point now = {}) noexcept
@@ -226,6 +231,7 @@ private:
             skippedNoLumaMotion = 0;
             skippedIdenticalMask = 0;
             skippedBackpressure = 0;
+            droppedNvrOrphans = 0;
             lastReportTime = now;
         }
     };
@@ -286,10 +292,93 @@ private:
     void workerLoop() noexcept;
     void stopWorker() noexcept;
 
+    struct NvrMotionGrid
+    {
+        int64_t timestampUs = 0;
+        int64_t endTimestampUs = 0;
+        int rows = 0;
+        int cols = 0;
+        int minCol = 0;
+        int maxCol = -1;
+        int minRow = 0;
+        int maxRow = -1;
+        std::vector<uint8_t> bits;
+
+        void computeBounds() noexcept
+        {
+            minCol = cols;
+            maxCol = -1;
+            minRow = rows;
+            maxRow = -1;
+            for (int col = 0; col < cols; ++col)
+            {
+                for (int row = 0; row < rows; ++row)
+                {
+                    if (isMotionAt(col, row))
+                    {
+                        minCol = std::min(minCol, col);
+                        maxCol = std::max(maxCol, col);
+                        minRow = std::min(minRow, row);
+                        maxRow = std::max(maxRow, row);
+                    }
+                }
+            }
+        }
+
+        bool isMotionAt(int col, int row) const noexcept
+        {
+            if (col < 0 || col >= cols || row < 0 || row >= rows || bits.empty())
+                return false;
+            const int bitIdx = rows * col + row;
+            const size_t byteIdx = static_cast<size_t>(bitIdx / 8);
+            if (byteIdx >= bits.size())
+                return false;
+            return (bits[byteIdx] & static_cast<uint8_t>(1u << (bitIdx % 8))) != 0;
+        }
+
+        bool overlapsBox(const Rect& box) const noexcept;
+    };
+
+    struct PendingDetectionEntry
+    {
+        struct TrackedItem
+        {
+            nx::sdk::Uuid trackId;
+            Rect boundingBox;
+            nx::sdk::Ptr<const nx::sdk::analytics::IObjectMetadata> metadata;
+        };
+        struct AuxPacket
+        {
+            nx::sdk::Uuid trackId;
+            nx::sdk::Ptr<nx::sdk::analytics::IMetadataPacket> packet;
+        };
+
+        struct PendingBestShot
+        {
+            BestShotPtr bestShot;
+            std::string title;
+        };
+
+        int64_t timestampUs = 0;
+        int64_t durationUs = 0;
+        std::vector<TrackedItem> objects;
+        std::vector<PendingBestShot> bestShots;
+        MetadataPacketList eventPackets;
+    };
+
+    void handleNvrMotionPacket(const nx::sdk::analytics::IMotionMetadataPacket* motionPacket) noexcept;
+    MetadataPacketList collectConfirmedOutputsLocked(int64_t nowTsUs) noexcept;
+    void queueAndFlushOutput(PendingDetectionEntry entry, int64_t nowTsUs) noexcept;
+
     Engine* const m_engine = nullptr;
     std::mutex m_processingMutex;
     std::mutex m_queueMutex;
+    std::mutex m_motionOutputMutex;
     std::condition_variable m_queueCv;
+    std::deque<NvrMotionGrid> m_nvrMotionHistory;
+    std::deque<PendingDetectionEntry> m_pendingOutputs;
+    std::unordered_map<nx::sdk::Uuid, int64_t, TrackColorAssigner::UuidHash> m_confirmedNvrTracks;
+    int64_t m_nvrDroppedOrphans = 0;
     bool m_stopWorker = false;
     bool m_hasPendingConfig = false;
     std::shared_ptr<const Config> m_pendingConfig;
@@ -331,6 +420,9 @@ private:
     LumaGrid m_prevLumaSample{};
     LumaGrid m_curLumaSample{};
     LumaGrid m_peekPrevLumaSample{};
+    std::array<uint8_t, (kLumaGridW * kLumaGridH + 7) / 8> m_peekSuppressedMask{};
+    bool m_suppressedMaskDirty = true;
+    size_t m_lastSuppressedStationaryCount = 0;
     bool m_hasPeekLumaSample = false;
     int m_peekLumaFrameW = 0;
     int m_peekLumaFrameH = 0;

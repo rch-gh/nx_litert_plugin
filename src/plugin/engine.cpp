@@ -566,7 +566,7 @@ std::string Engine::manifestString() const noexcept
 {
     const nx::kit::Json manifestJson = nx::kit::Json::object {
         { "capabilities", "needUncompressedVideoFrames_yuv420" },
-        { "streamTypeFilter", "uncompressedVideo" },
+        { "streamTypeFilter", "motion|uncompressedVideo" },
         { "preferredStream", "secondary" },
         { "deviceAgentSettingsModel", deviceAgentSettingsModelJson(/*showEdgeTpuPerformance*/ false) },
     };
@@ -781,6 +781,14 @@ protected:
                         { "description",
                             "Emit telemetry and critical error Plugin Diagnostic Events to the VMS server." },
                         { "defaultValue", true },
+                    },
+                    Json::object {
+                        { "type", "Banner" },
+                        { "icon", "info" },
+                        { "text",
+                            "Note: VMS Motion Detection must be enabled on each camera for object detections "
+                            "to be emitted. Detections are queued and matched against NVR motion events to "
+                            "prevent orphaned tracks outside recorded time ranges." },
                     },
                     Json::object {
                         { "type", "GroupBox" },

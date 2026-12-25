@@ -64,6 +64,10 @@ public:
     {
         return m_personTracker ? m_personTracker->activeTracksBounds() : std::nullopt;
     }
+    std::optional<NormalizedCropRoi> movingTracksBounds() const noexcept
+    {
+        return m_personTracker ? m_personTracker->movingTracksBounds() : std::nullopt;
+    }
     void fillStationaryTrackBounds(std::vector<NormalizedCropRoi>& out) const
     {
         if (m_personTracker)

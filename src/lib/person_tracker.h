@@ -57,6 +57,7 @@ public:
     bool areAllTracksStationary() const noexcept;
     DetectionList cachedDetections() const;
     std::optional<NormalizedCropRoi> activeTracksBounds() const noexcept;
+    std::optional<NormalizedCropRoi> movingTracksBounds() const noexcept;
     void fillStationaryTrackBounds(std::vector<NormalizedCropRoi>& out) const;
     bool isTrackActive(const nx::sdk::Uuid& trackId) const { return m_tracks.find(trackId) != m_tracks.end(); }
     void advanceMissedFrames(size_t missedFrames);
